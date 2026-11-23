@@ -208,24 +208,6 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("⚠️ أرسل رقماً.")
         return
 
-    # ═══ 16. Referral bonus ═══
-    if mode == "set_referral_bonus":
-        if user_id != OWNER_ID: return
-        try:
-            bonus = float(text)
-            if bonus < 0:
-                await update.message.reply_text("⚠️ المبلغ >= 0!")
-                return
-            config = load_config()
-            config["referral_bonus"] = bonus
-            save_config(config)
-            await update.message.reply_text(f"✅ تم تحديث مكافأة الإحالة: ${bonus:.2f}")
-            context.user_data.pop("mode", None)
-            await owner_panel(update, context)
-        except ValueError:
-            await update.message.reply_text("⚠️ أرسل رقماً.")
-        return
-
     # ═══ 16b. إعدادات إحالة البوت الأول ═══
     if mode in {"set_ref2_bonus", "set_ref2_link", "set_ref2_api", "set_ref2_referrer"}:
         await handle_ref2_setting_input(update, context, mode, text)
@@ -777,8 +759,6 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await rc_view(update, context)
     elif data == "referral_settings":
         await referral_settings(update, context)
-    elif data == "set_referral_bonus":
-        await set_referral_bonus(update, context)
     elif data == "referral_stats":
         await referral_stats(update, context)
     elif data == "edit_my_accounts":

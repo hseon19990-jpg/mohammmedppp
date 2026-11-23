@@ -1646,9 +1646,9 @@ def generate_referral_code():
     return secrets.token_hex(4).upper()
 
 
-def referral_links(bot_username: str, code: str) -> Tuple[str, str]:
-    return (f"https://t.me/{bot_username}?start={code}",
-            f"https://t.me/{bot_username}?start=B2_{code}")
+def referral_link(bot_username: str, code: str) -> str:
+    """رابط الإحالة الوحيد: يُكافأ صاحبه مرة واحدة عند تفعيل البوت الأول."""
+    return f"https://t.me/{bot_username}?start={code}"
 
 
 async def referral_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1663,17 +1663,15 @@ async def referral_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_data["referral_code"] = referral_code
         save_user(user_id, user_data)
     bot_username = (await context.bot.get_me()).username
-    link1, link2 = referral_links(bot_username, referral_code)
+    link = referral_link(bot_username, referral_code)
     config = load_config()
-    bonus2 = float(config.get("ref2_bonus", 0.0) or 0.0)
-    msg = (f"🔗 *نظام الإحالة*\n\n"
+    bonus = float(config.get("ref2_bonus", 0.0) or 0.0)
+    msg = (f"🔗 *رابط الإحالة*\n\n"
            f"📊 *إحصائياتك:*\n💰 المكافآت: ${float(user_data.get('referral_earnings', 0.0)):.2f}\n"
            f"👥 عدد الإحالات: {user_data.get('total_referrals', 0)}\n\n"
-           f"1️⃣ *الإحالة العادية* — ينضم صديقك للقنوات فقط، وتحصل على مكافأة عند قبول إيميله:\n`{link1}`\n\n"
-           f"2️⃣ *إحالة البوت الأول* — ينضم صديقك للقنوات ويفعّل البوت الأول، "
-           f"ويجب أن يكون جديداً في البوتين. تحصل على *${bonus2:.2f}* مرة واحدة فقط عن كل شخص:\n`{link2}`")
-    buttons = [("📋 نسخ الرابط العادي", f"copy_referral:{referral_code}"),
-               ("📋 نسخ رابط البوت الأول", f"copy_referral2:{referral_code}")]
+           f"ينضم صديقك للقنوات ويفعّل البوت الأول، ويجب أن يكون جديداً في البوتين. "
+           f"تحصل على *${bonus:.2f}* مرة واحدة فقط عن كل شخص:\n`{link}`")
+    buttons = [("📋 نسخ رابط الإحالة", f"copy_referral:{referral_code}")]
     if get_ref_contest().get("active"):
         buttons.append(("🏆 مسابقة الإحالات", "rc_view"))
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
@@ -1684,11 +1682,11 @@ async def copy_referral(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_forced_channel(update, context):
         return
     query = update.callback_query
-    kind, _, code = (query.data or "").partition(":")
+    # copy_referral2 يبقى مقبولاً لأزرار رسائل قديمة؛ كلاهما يعيد الرابط نفسه.
+    _, _, code = (query.data or "").partition(":")
     bot_username = (await context.bot.get_me()).username
-    link1, link2 = referral_links(bot_username, code)
-    link = link2 if kind == "copy_referral2" else link1
-    buttons = [("🔗 عرض روابط الإحالة", "referral_menu"),
+    link = referral_link(bot_username, code)
+    buttons = [("🔗 رابط الإحالة", "referral_menu"),
                ("🔙 القائمة الرئيسية", "main_menu")]
     await query.edit_message_text(f"📋 *رابطك:*\n\n`{link}`", parse_mode=ParseMode.MARKDOWN,
                                   reply_markup=kb_vertical(buttons))
@@ -1700,13 +1698,11 @@ async def referral_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("🚫 مالك فقط.", show_alert=True)
         return
     config = load_config()
-    referral_bonus = float(config.get("referral_bonus", 0.0) or 0.0)
     ref2_bonus = float(config.get("ref2_bonus", 0.0) or 0.0)
     ref2_link = config.get("ref2_partner_link") or "غير مضبوط"
     ref2_api = config.get("ref2_api_url") or "غير مضبوط"
     key_state = "✅ موجود" if os.environ.get("PARTNER_API_KEY", "").strip() else "❌ غير مضبوط"
-    buttons = [("💲 مكافأة الإحالة العادية", "set_referral_bonus"),
-               ("💲 مكافأة إحالة البوت الأول", "set_ref2_bonus"),
+    buttons = [("💲 مكافأة الإحالة (مرة واحدة)", "set_ref2_bonus"),
                ("🔗 رابط البوت الأول", "set_ref2_link"),
                ("🌐 رابط API للبوت الأول", "set_ref2_api"),
                ("👤 حساب الإحالة الثاني", "set_ref2_referrer"),
@@ -1715,24 +1711,12 @@ async def referral_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
                ("🔙 إعدادات المالك", "owner_panel")]
     await query.edit_message_text(
         "🔗 *إعدادات الإحالة*\n\n"
-        f"💰 مكافأة الإحالة العادية (لكل إيميل مقبول): ${referral_bonus:.2f}\n"
-        f"💰 مكافأة إحالة البوت الأول (مرة واحدة): ${ref2_bonus:.2f}\n"
+        f"💰 مكافأة الإحالة (مرة واحدة عند تفعيل البوت الأول): ${ref2_bonus:.2f}\n"
         f"🔗 رابط البوت الأول: `{ref2_link}`\n"
         f"🌐 رابط API: `{ref2_api}`\n"
         f"👤 حساب الإحالة الثاني (يجب أن تصله الإحالة): `{config.get('ref2_expected_referrer') or 'غير مضبوط'}`\n"
         f"🔑 مفتاح PARTNER\\_API\\_KEY: {key_state}",
         parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
-
-
-async def set_referral_bonus(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if update.effective_user.id != OWNER_ID:
-        await query.answer("🚫 مالك فقط.", show_alert=True)
-        return
-    await query.edit_message_text("💰 *مكافأة الإحالة*\n\nأرسل المبلغ الجديد:",
-                                  parse_mode=ParseMode.MARKDOWN,
-                                  reply_markup=kb_single("🔙 إلغاء", "referral_settings"))
-    context.user_data["mode"] = "set_referral_bonus"
 
 
 async def set_ref2_setting(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1742,7 +1726,7 @@ async def set_ref2_setting(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("🚫 مالك فقط.", show_alert=True)
         return
     prompts = {
-        "set_ref2_bonus": "💰 أرسل مكافأة إحالة البوت الأول بالدولار (تُدفع مرة واحدة):",
+        "set_ref2_bonus": "💰 أرسل مكافأة الإحالة بالدولار (تُدفع مرة واحدة عند تفعيل البوت الأول):",
         "set_ref2_link": ("🔗 أرسل رابط البوت الأول كما تريد أن يظهر للأعضاء، مثل `https://t.me/BotName?start=xxx`.\n"
                           "سيظهر نفسه لكل الأعضاء دون أي تغيير."),
         "set_ref2_referrer": ("👤 أرسل يوزر أو آيدي حسابك الثاني في البوت الأول (الذي وضعت رابط إحالته).\n"
@@ -3495,16 +3479,11 @@ async def service_edit_types_save(update: Update, context: ContextTypes.DEFAULT_
 
 
 # ==================== REFERRAL HANDLER ====================
-def parse_referral_payload(arg: str) -> Tuple[int, str]:
-    """(النوع، الكود): 1 = إحالة عادية، 2 = إحالة البوت الأول، 0 = غير صالح."""
+def parse_referral_payload(arg: str) -> str:
+    """يعيد كود الإحالة أو نصاً فارغاً. يقبل الصيغة الجديدة CODE والقديمة B2_CODE."""
     arg = (arg or "").strip()
-    if arg.upper().startswith("B2_"):
-        code, kind = arg[3:], 2
-    else:
-        code, kind = arg, 1
-    if len(code) == 8 and code.isalnum():
-        return kind, code
-    return 0, ""
+    code = arg[3:] if arg.upper().startswith("B2_") else arg
+    return code if len(code) == 8 and code.isalnum() else ""
 
 
 def register_start(user_id: int, payload: str) -> str:
@@ -3518,15 +3497,11 @@ def register_start(user_id: int, payload: str) -> str:
     user_data = get_user(user_id)
     changed = not existed
     notice = ""
-    kind, code = parse_referral_payload(payload)
-    if kind and user_id != OWNER_ID:
-        if kind == 1:
-            if not user_data.get("referred_by") and not user_data.get("pending_ref1"):
-                user_data["pending_ref1"] = code
-                changed = True
-        elif existed:
+    code = parse_referral_payload(payload)
+    if code and user_id != OWNER_ID:
+        if existed:
             if not user_data.get("ref2"):
-                notice = "⚠️ رابط إحالة البوت الأول للأعضاء الجدد فقط، ولا تُحتسب الإحالة لك."
+                notice = "⚠️ رابط الإحالة للأعضاء الجدد فقط، ولا تُحتسب الإحالة لك."
         elif not user_data.get("ref2"):
             user_data["ref2"] = {"code": code, "status": "pending", "new_in_bot2": True,
                                  "started_at": datetime.now(timezone.utc).isoformat()}
@@ -3553,45 +3528,10 @@ def build_partner_link(config: dict, user_id: int = 0) -> str:
     return str(config.get("ref2_partner_link") or "").strip()
 
 
-async def handle_referral(update: Update, context: ContextTypes.DEFAULT_TYPE, referral_code: str):
-    """الإحالة العادية (النوع 1)."""
-    chat_id = update.effective_chat.id
-    user_id = update.effective_user.id
-    user_data = get_user(user_id)
-    if user_data.get("referral_code") == referral_code:
-        await context.bot.send_message(chat_id, "⚠️ لا يمكنك استخدام رابطك!")
-        return
-    if user_data.get("referred_by"):
-        await context.bot.send_message(chat_id, "ℹ️ أنت مشترك بالفعل.")
-        return
-    users = load_json(USERS_DB)
-    referrer_id = None
-    for uid, encrypted_data in users.items():
-        data = decrypt_user_data(encrypted_data)
-        if data.get("referral_code") == referral_code:
-            referrer_id = int(uid)
-            break
-    if not referrer_id or referrer_id == user_id:
-        await context.bot.send_message(chat_id, "❌ رابط غير صالح.")
-        return
-    user_data["referred_by"] = referrer_id
-    save_user(user_id, user_data)
-    await context.bot.send_message(
-        chat_id, f"✅ *تم تفعيل الإحالة!*\n\n👤 بواسطة: {referrer_id}",
-        parse_mode=ParseMode.MARKDOWN)
-    try:
-        await context.bot.send_message(
-            chat_id=referrer_id,
-            text=f"🎉 *إحالة جديدة!*\n\n👤 المستخدم {user_id} انضم.",
-            parse_mode=ParseMode.MARKDOWN)
-    except Exception:
-        pass
-
-
 async def show_ref2_activation(update: Update, context: ContextTypes.DEFAULT_TYPE):
     link = build_partner_link(load_config(), update.effective_user.id)
     rows = []
-    text = ("🎁 *إحالة البوت الأول*\n\n"
+    text = ("🎁 *رابط الإحالة*\n\n"
             "لتُحتسب الإحالة لصديقك الذي دعاك:\n"
             "1️⃣ اضغط «تفعيل البوت الأول» ثم اضغط Start هناك\n"
             "2️⃣ ارجع إلى هنا واضغط «تحققت من التفعيل»\n\n"
@@ -3609,12 +3549,6 @@ async def process_pending_referrals(update: Update, context: ContextTypes.DEFAUL
     """يُستدعى بعد اجتياز بوابة القنوات. يعيد True إن عرض شاشة بدل القائمة الرئيسية."""
     user_id = update.effective_user.id
     user_data = get_user(user_id)
-    code1 = user_data.get("pending_ref1")
-    if code1:
-        user_data["pending_ref1"] = ""
-        save_user(user_id, user_data)
-        await handle_referral(update, context, code1)
-        user_data = get_user(user_id)
     ref2 = user_data.get("ref2")
     if isinstance(ref2, dict) and ref2.get("status") == "pending":
         await show_ref2_activation(update, context)

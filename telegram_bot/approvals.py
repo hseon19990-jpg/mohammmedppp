@@ -765,33 +765,6 @@ async def admin_verify_and_store(update: Update, context: ContextTypes.DEFAULT_T
 
     await schedule_leave_check(context, target_uid, email, account_record["release_at"])
 
-    referred_by = user_data.get("referred_by")
-    if referred_by:
-        config_ref = load_config()
-        referral_bonus = float(config_ref.get("referral_bonus", 0.0))
-        if referral_bonus > 0:
-            referrer_data = get_user(referred_by)
-            referrer_data["referral_earnings"] = clamp_money(float(referrer_data.get("referral_earnings", 0.0)) + referral_bonus)
-            referrer_data["balance"] = clamp_money(float(referrer_data.get("balance", 0.0)) + referral_bonus)
-            referrer_data["total_credited_balance"] = clamp_money(float(referrer_data.get("total_credited_balance", 0.0) or 0.0) + referral_bonus)
-            referrer_data["total_referrals"] = int(referrer_data.get("total_referrals", 0)) + 1
-            add_transaction(referrer_data, "referral", referral_bonus, f"Referral bonus for user {target_uid}", email)
-            save_user(referred_by, referrer_data)
-            try:
-                await context.bot.send_message(
-                    chat_id=referred_by,
-                    text=t(referred_by, "referral_bonus_received", bonus=referral_bonus),
-                    parse_mode=ParseMode.MARKDOWN)
-            except Exception:
-                pass
-        try:
-            await context.bot.send_message(
-                chat_id=referred_by,
-                text=t(referred_by, "referral_approved_msg", uid=target_uid, email=email),
-                parse_mode=ParseMode.MARKDOWN)
-        except Exception:
-            pass
-
     try:
         await context.bot.send_message(
             chat_id=OWNER_ID,
@@ -3457,17 +3430,6 @@ async def admin_recovery_finish_ok(update: Update, context: ContextTypes.DEFAULT
         save_user(admin_id, admin_data)
     await schedule_leave_check(context, target_uid, email, record["release_at"])
 
-    referred_by = user_data.get("referred_by")
-    if referred_by:
-        ref_bonus = float(load_config().get("referral_bonus", 0.0))
-        if ref_bonus > 0:
-            ref = get_user(referred_by)
-            ref["referral_earnings"] = clamp_money(float(ref.get("referral_earnings", 0.0)) + ref_bonus)
-            ref["balance"] = clamp_money(float(ref.get("balance", 0.0)) + ref_bonus)
-            ref["total_credited_balance"] = clamp_money(float(ref.get("total_credited_balance", 0.0) or 0.0) + ref_bonus)
-            ref["total_referrals"] = int(ref.get("total_referrals", 0)) + 1
-            add_transaction(ref, "referral", ref_bonus, f"Referral bonus for user {target_uid}", email)
-            save_user(referred_by, ref)
     try:
         await context.bot.send_message(
             chat_id=target_uid,

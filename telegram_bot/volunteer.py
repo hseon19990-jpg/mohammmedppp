@@ -47,7 +47,10 @@ def get_volunteer_progress(user_id: int) -> dict:
     for data in users.values():
         if not isinstance(data, dict):
             continue
-        if _to_int(data.get("referred_by")) != user_id:
+        ref2 = data.get("ref2")
+        by_ref2 = (isinstance(ref2, dict) and ref2.get("status") == "paid"
+                   and _to_int(ref2.get("referrer")) == user_id)
+        if _to_int(data.get("referred_by")) != user_id and not by_ref2:
             continue
         invited += 1
         if _to_int(data.get("total_approved_emails")) >= 1:

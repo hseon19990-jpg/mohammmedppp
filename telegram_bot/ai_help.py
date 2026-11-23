@@ -165,8 +165,8 @@ def _ai_live_state() -> str:
 
     # --- بقية الميزات ---
     try:
-        rb = float(config.get("referral_bonus", 0) or 0)
-        out.append(f"REFERRAL: bonus per accepted friend account = {_fmt_money(rb)}." if rb > 0
+        rb = float(config.get("ref2_bonus", 0) or 0)
+        out.append(f"REFERRAL: one-time bonus per new friend who activates the first bot via the member's referral link = {_fmt_money(rb)}." if rb > 0
                    else "REFERRAL: the referral section exists; see it for current terms.")
     except Exception:
         pass
