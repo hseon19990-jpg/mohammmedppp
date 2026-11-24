@@ -47,13 +47,13 @@ PRICES (live, per account): {prices}
 
 MAIN MENU BUTTONS (member): "➕ بيع إيميل قديم", "🆕 بيع إيميل جديد", "💰 أموالي", "📜 سجل معاملاتي", "📋 حساباتي", "🏆 الأكثر بيعاً", "📧 الإيميلات المرفوضة", "📺 تعليم", "🛒 سحب", "🔗 الإحالة", "✏️ تعديل حساباتي", "🌐 تغيير اللغة", and "🎁 الهدية اليومية" when enabled.
 
-SELL OLD EMAIL ("➕ بيع إيميل قديم"): the email must already exist on Google. 4 steps: (1) email, (2) main password, (3) 2FA key (32-character Base32 key, example JBSW Y3DP EHPK 3PXP), (4) app password (16 characters, with or without spaces). Reward is tiered: email+password = lowest, +2FA = middle, +app password = full price. The member may finish after 2 or 3 steps: the account goes to administration review after checking the email exists, and the member gets the lower price into pending balance, delivered after admin acceptance. Completing all 4 steps triggers an automatic check right after sending the app password and, if it passes, the account is accepted automatically and the reward is held 24 hours, then re-checked; if the second check passes the points become permanent, if it fails the account is rejected. Tutorial videos are available inside the steps ("📹 طريقة إنشاء حساب", "📹 طريقة تغيير الباسورد", "📹 كيف أجد رمز المصادقة؟", "📹 كيف أحصل على كلمة مرور التطبيق؟") and in "📺 تعليم".
+SELL OLD EMAIL ("➕ بيع إيميل قديم"): the email must already exist on Google. 4 steps: (1) email, (2) main password, (3) 2FA key (32-character Base32 key, example JBSW Y3DP EHPK 3PXP), (4) app password (16 characters, with or without spaces). Reward is tiered: email+password = lowest, +2FA = middle, +app password = full price. The member may finish after 2 or 3 steps: the account goes to administration review after checking the email exists, and the member gets the lower price into pending balance, delivered after admin acceptance. Completing all 4 steps triggers an automatic check right after sending the app password and, if it passes, the account is accepted automatically and the reward is held for the hold period set by the owner (48 hours by default), then re-checked; if the second check passes the points become permanent, if it fails the account is rejected. Tutorial videos are available inside the steps ("📹 طريقة إنشاء حساب", "📹 طريقة تغيير الباسورد", "📹 كيف أجد رمز المصادقة؟", "📹 كيف أحصل على كلمة مرور التطبيق؟") and in "📺 تعليم".
 
 SELL NEW EMAIL ("🆕 بيع إيميل جديد"): the bot generates an available email, a first name and a password. The member creates that exact account on Google sign-up using the given details, then presses "✅ إكمال"; the bot checks the account was really created (if not, create it then press "🔄 لقد أنشأته، أعد الفحص"). Then the member sends the 2FA key, then the app password (same tiers and price logic as old emails). Finishing without 2FA or without app password is allowed for a lower reward and sends the account to administration review.
 
 RULES: An already accepted email cannot be sent again. A rejected email can be retried, up to 3 rejections for the same email, after which it cannot be sent again. Three consecutive rejected emails cause a 24-hour ban from sending new accounts and deletion of the member's pending emails. A password or app password already used by another account is not accepted. Wrong email/password or wrong 2FA/app password formats are rejected with a message; the member can fix and resend. Verification attempts are rate limited: wait the number of seconds shown.
 
-WALLET ("💰 أموالي"): shows pending (awaiting review), held (24-hour hold), and owned balance (available for withdrawal). "📜 سجل معاملاتي" shows the last 20 transactions. "📋 حساباتي" lists accepted, pending and rejected accounts (hold status: held 24h / done / rejected after 24h). "📧 الإيميلات المرفوضة" lists rejected emails with the reason; the member can usually fix and retry.
+WALLET ("💰 أموالي"): shows pending (awaiting review), held (hold period set by the owner, 48 hours by default), and owned balance (available for withdrawal). "📜 سجل معاملاتي" shows the last 20 transactions. "📋 حساباتي" lists accepted, pending and rejected accounts (hold status: held / done / rejected after the hold). "📧 الإيميلات المرفوضة" lists rejected emails with the reason; the member can usually fix and retry.
 
 EDIT MY ACCOUNTS ("✏️ تعديل حساباتي"): for accounts still in progress the member can change the password, the 2FA key, the app password, or delete the account.
 
@@ -140,17 +140,19 @@ def _ai_live_state() -> str:
     except Exception:
         pass
     try:
-        masters = get_master_balance_config()
+        masters = get_active_master_balance_config()
         parts = [f'{m["emoji"]} {m["name"]} (1 dollar = {m["rate"]:g} units, fee {_fmt_money(m["fee"])})'
                  for m in masters.values()]
-        w.append('- "🎖️ ماستر وأرصدة": ' + "; ".join(parts) +
-                 f"; minimum order {MASTER_BALANCE_MIN_UNITS} units")
+        if parts:
+            w.append('- "🎖️ ماستر وأرصدة": ' + "; ".join(parts) +
+                     f"; minimum order {MASTER_BALANCE_MIN_UNITS} units")
     except Exception:
         pass
     try:
         nets = "; ".join(f'{c["name"]} {c["symbol"]} (min {_fmt_money(c["min"])}, fee {_fmt_money(c["fee"])})'
-                         for c in CRYPTO_WITHDRAWALS.values())
-        w.append('- "💎 سحب عملات رقمية": ' + nets + ". The fee is added on top of the requested amount.")
+                         for c in get_active_crypto_withdrawals().values())
+        if nets:
+            w.append('- "💎 سحب عملات رقمية": ' + nets + ". The fee is added on top of the requested amount.")
     except Exception:
         pass
     if config.get("tg_lion_store_visible", True):

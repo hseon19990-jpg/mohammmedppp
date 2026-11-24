@@ -55,6 +55,9 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if mode.startswith("master_rate_"):
         from telegram_bot.owner import handle_master_rate_input
         await handle_master_rate_input(update, context); return
+    if mode == "hold_hours_input":
+        from telegram_bot.owner import handle_hold_hours_input
+        await handle_hold_hours_input(update, context); return
 
     # ═══ 0d. Owner IMAP audit (email:app_password list) ═══
     if mode == IMAP_AUDIT_MODE:
@@ -323,6 +326,20 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await complete_order_callback(update, context)
     elif data.startswith("confirm_complete_order:"):
         await confirm_complete_order(update, context)
+
+    # ═══ Withdraw methods on/off (owner) ═══
+    elif data == "hold_hours_settings":
+        await hold_hours_settings(update, context)
+    elif data == "hold_hours_edit":
+        await hold_hours_edit(update, context)
+    elif data == "hold_hours_apply":
+        await hold_hours_apply(update, context)
+    elif data == "hold_hours_apply_do":
+        await hold_hours_apply_do(update, context)
+    elif data == "wd_methods":
+        await withdraw_methods_settings(update, context)
+    elif data.startswith("wd_toggle:"):
+        await toggle_withdraw_method(update, context)
 
     # ═══ NEW: Master rate settings (owner) ═══
     elif data == "master_rate_settings":

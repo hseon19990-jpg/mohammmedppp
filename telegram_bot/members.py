@@ -831,8 +831,8 @@ async def add_account_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "requested_amount": price,
             "timestamp": approval_time.isoformat(),
             "approval_time": approval_time.isoformat(),
-            "release_at": (approval_time + timedelta(seconds=LEAVE_HOLD_SECONDS)).isoformat(),
-            "hold_seconds": LEAVE_HOLD_SECONDS,
+            "release_at": (approval_time + timedelta(seconds=get_leave_hold_seconds())).isoformat(),
+            "hold_seconds": get_leave_hold_seconds(),
             "extracted": False, "has_totp": True, "has_app_pass": True,
             "user_name": user.full_name or "unknown",
             "user_username": user.username or "none",
@@ -1463,8 +1463,8 @@ async def handle_sell_new_email_app_pass(update: Update, context: ContextTypes.D
         "totp": str(creds.get("totp", "")), "app_pass": str(cleaned),
         "amount": new_amount, "requested_amount": new_amount,
         "timestamp": approval_time.isoformat(), "approval_time": approval_time.isoformat(),
-        "release_at": (approval_time + timedelta(seconds=LEAVE_HOLD_SECONDS)).isoformat(),
-        "hold_seconds": LEAVE_HOLD_SECONDS, "extracted": False,
+        "release_at": (approval_time + timedelta(seconds=get_leave_hold_seconds())).isoformat(),
+        "hold_seconds": get_leave_hold_seconds(), "extracted": False,
         "has_totp": True, "has_app_pass": True,
         "user_name": user.full_name or "unknown",
         "user_username": user.username or "none",
@@ -1671,7 +1671,7 @@ async def schedule_leave_check(context: ContextTypes.DEFAULT_TYPE, user_id: int,
         job.schedule_removal()
     release_time = parse_iso_datetime(release_at)
     if release_time is None:
-        release_time = datetime.now(timezone.utc) + timedelta(seconds=LEAVE_HOLD_SECONDS)
+        release_time = datetime.now(timezone.utc) + timedelta(seconds=get_leave_hold_seconds())
         release_at = release_time.isoformat()
     delay = max(0, (release_time - datetime.now(timezone.utc)).total_seconds())
     context.job_queue.run_once(
@@ -1711,7 +1711,7 @@ async def check_leave_status(context: ContextTypes.DEFAULT_TYPE):
         save_user(user_id, user_data)
         return
     price = float(account.get("amount", 0.0))
-    hold_hours = max(1, int(account.get("hold_seconds", LEAVE_HOLD_SECONDS)) // 3600)
+    hold_hours = max(1, int(account.get("hold_seconds", LEAVE_HOLD_LEGACY_SECONDS)) // 3600)
     allowed, wait = imap_rate_ok(email)
     if not allowed:
         await schedule_leave_check(context, user_id, email,
@@ -1973,7 +1973,7 @@ async def restore_leave_checks(application: Application):
                 approval_time = parse_iso_datetime(account.get("approval_time"))
                 if approval_time is None:
                     continue
-                hold_seconds = int(account.get("hold_seconds", LEAVE_HOLD_SECONDS))
+                hold_seconds = int(account.get("hold_seconds", LEAVE_HOLD_LEGACY_SECONDS))
                 release_at = approval_time + timedelta(seconds=hold_seconds)
                 account["release_at"] = release_at.isoformat()
                 changed = True

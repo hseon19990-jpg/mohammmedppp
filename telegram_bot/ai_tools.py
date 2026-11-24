@@ -10,6 +10,10 @@ import re
 
 from telegram_bot.core import *
 
+
+def _hold_tok(text: str) -> str:
+    return text.replace("§H§", str(get_leave_hold_hours()))
+
 # ==================== كشف النوايا ====================
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]{3,}@[A-Za-z0-9\-]+\.[A-Za-z0-9.\-]{2,}")
 _BARE_USER_RE = re.compile(r"^[A-Za-z0-9._]{4,40}$")
@@ -112,12 +116,12 @@ ASK_EMAIL_TEXT = {
 _T = {
     "ar": {
         "released": "✅ {email}\nمقبول، وتم تحويل نقاطك (${amount}) إلى رصيدك المتاح{when}.\nتجدها في «💰 أموالي» وفي «📜 سجل معاملاتي».",
-        "hold": "⏳ {email}\nمقبول، ونقاطك (${amount}) محجوزة حالياً لمدة 24 ساعة، ثم يُجرى فحص ثانٍ للحساب.\nالمتبقي تقريباً: {remaining}. إذا نجح الفحص الثاني تتحول النقاط إلى رصيدك تلقائياً، وإذا فشل يُرفض الحساب.",
+        "hold": "⏳ {email}\nمقبول، ونقاطك (${amount}) محجوزة حالياً لمدة §H§ ساعة، ثم يُجرى فحص ثانٍ للحساب.\nالمتبقي تقريباً: {remaining}. إذا نجح الفحص الثاني تتحول النقاط إلى رصيدك تلقائياً، وإذا فشل يُرفض الحساب.",
         "hold_due": "⏳ {email}\nمقبول، وموعد الفحص الثاني حان أو قارب. سيتم الفحص ثم تحويل نقاطك (${amount}) تلقائياً إذا نجح.",
         "frozen": "⏳ {email}\nمقبول، لكن تحويل نقاطك (${amount}) متوقف مؤقتاً لحين مراجعة من الإدارة. تواصل مع الدعم لمعرفة التفاصيل.",
-        "pending": "🕓 {email}\nبانتظار مراجعة الإدارة{waited}. بعد القبول تُحجز النقاط (${amount}) لمدة 24 ساعة ثم تُحوَّل لرصيدك بعد الفحص الثاني. ما يلزمك أي إجراء الآن.",
+        "pending": "🕓 {email}\nبانتظار مراجعة الإدارة{waited}. بعد القبول تُحجز النقاط (${amount}) لمدة §H§ ساعة ثم تُحوَّل لرصيدك بعد الفحص الثاني. ما يلزمك أي إجراء الآن.",
         "rejected": "❌ {email}\nتم رفضه. السبب: {reason}.{attempts}",
-        "rejected_second": "❌ {email}\nقُبل أولاً لكنه فشل في الفحص الثاني بعد 24 ساعة، فتم رفضه وخصم نقاطه (${amount}). لا يمكن إرسال هذا الإيميل مجدداً.",
+        "rejected_second": "❌ {email}\nقُبل أولاً لكنه فشل في الفحص الثاني بعد §H§ ساعة، فتم رفضه وخصم نقاطه (${amount}). لا يمكن إرسال هذا الإيميل مجدداً.",
         "blocked": "🚫 {email}\nهذا الإيميل غير مقبول للإرسال مجدداً.",
         "session": "📝 {email}\nلم يُرسل للمراجعة بعد، ما زال في خطوات الإنشاء. أكمل الخطوات من «🆕 بيع إيميل جديد» ليتم فحصه.",
         "ban": "⚠️ {email}\nلا أجد هذا الإيميل في حسابك. حسابك عليه حظر مؤقت من الإرسال حتى {until}، وعند بدء الحظر تُحذف الطلبات المعلقة. بعد انتهائه أعد إرسال الإيميل.",
@@ -138,9 +142,9 @@ _T = {
         "hold": "⏳ {email}\nAccepted. Your points (${amount}) are on a 24-hour hold, then a second check is run on the account.\nTime left: about {remaining}. If the second check passes, the points move to your balance automatically; if it fails, the account is rejected.",
         "hold_due": "⏳ {email}\nAccepted, and the second check is due now or very soon. If it passes, your points (${amount}) are released automatically.",
         "frozen": "⏳ {email}\nAccepted, but the release of your points (${amount}) is temporarily paused pending an admin review. Contact support for details.",
-        "pending": "🕓 {email}\nWaiting for admin review{waited}. After acceptance the points (${amount}) are held for 24 hours, then released after the second check. You don't need to do anything now.",
+        "pending": "🕓 {email}\nWaiting for admin review{waited}. After acceptance the points (${amount}) are held for §H§ hours, then released after the second check. You don't need to do anything now.",
         "rejected": "❌ {email}\nRejected. Reason: {reason}.{attempts}",
-        "rejected_second": "❌ {email}\nIt was accepted at first but failed the second check after 24 hours, so it was rejected and its points (${amount}) were deducted. This email can't be submitted again.",
+        "rejected_second": "❌ {email}\nIt was accepted at first but failed the second check after §H§ hours, so it was rejected and its points (${amount}) were deducted. This email can't be submitted again.",
         "blocked": "🚫 {email}\nThis email can no longer be submitted.",
         "session": "📝 {email}\nIt hasn't been submitted for review yet; it's still in the creation steps. Finish the steps from \"🆕 بيع إيميل جديد\" so it can be checked.",
         "ban": "⚠️ {email}\nI can't find this email in your account. Your account has a temporary submission ban until {until}, and pending requests are removed when a ban starts. Resend the email after it ends.",
@@ -223,7 +227,7 @@ def diagnose_email(uid: int, email: str) -> str:
             secs = int((release_at - now).total_seconds())
             h, m = secs // 3600, (secs % 3600) // 60
             remaining = L["hours"].format(h=h, m=m) if h else L["mins"].format(m=max(m, 1))
-            return L["hold"].format(email=email, amount=amount, remaining=remaining)
+            return _hold_tok(L["hold"].format(email=email, amount=amount, remaining=remaining))
         return L["hold_due"].format(email=email, amount=amount)
 
     # 2) بانتظار مشرف
@@ -236,14 +240,14 @@ def diagnose_email(uid: int, email: str) -> str:
             hours = int((now - ts).total_seconds() // 3600)
             if hours >= 1:
                 waited = L["waited"].format(h=hours)
-        return L["pending"].format(email=email, amount=_amount(req), waited=waited)
+        return _hold_tok(L["pending"].format(email=email, amount=_amount(req), waited=waited))
 
     # 3) مرفوض
     rejected_all = [r for r in (user_data.get("rejected_requests") or []) if _same(r, email)]
     if rejected_all:
         last = rejected_all[-1]
         if last.get("reject_reason") == "imap_failed_24h" or last.get("rejected_at_24h"):
-            return L["rejected_second"].format(email=email, amount=_amount(last))
+            return _hold_tok(L["rejected_second"].format(email=email, amount=_amount(last)))
         count = len([r for r in rejected_all if not r.get("imap_auto_rejected")])
         left = MAX_REJECTIONS_PER_EMAIL - count
         attempts = L["attempts_left"].format(n=left) if left > 0 else L["attempts_none"]

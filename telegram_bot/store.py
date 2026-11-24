@@ -552,6 +552,12 @@ async def crypto_withdraw_menu(update: Update, context: ContextTypes.DEFAULT_TYP
                                       reply_markup=kb_single("🔙 القائمة الرئيسية", "main_menu"))
         return
     balance = spendable_balance_cents(user_data) / 100
+    if not get_active_crypto_withdrawals():
+        await query.edit_message_text(
+            "💎 <b>سحب العملات الرقمية</b>\n\n⛔ هذا القسم غير متاح حالياً.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb_single("🔙 قسم السحب", "withdraw_store"))
+        return
     await query.edit_message_text(
         f"💎 <b>سحب العملات الرقمية</b>\n\n"
         f"💳 <b>رصيدك المتاح:</b> <code>${balance:.2f}</code>\n\n"
@@ -572,6 +578,9 @@ async def crypto_pick_network(update: Update, context: ContextTypes.DEFAULT_TYPE
     info = CRYPTO_WITHDRAWALS.get(key)
     if not info:
         await query.answer("⚠️", show_alert=True)
+        return
+    if is_withdraw_method_disabled("crypto", key):
+        await query.answer("⛔ هذه الطريقة غير متاحة حالياً.", show_alert=True)
         return
     user_data = get_user(uid)
     balance = spendable_balance_cents(user_data) / 100
@@ -614,6 +623,11 @@ async def crypto_handle_wallet(update: Update, context: ContextTypes.DEFAULT_TYP
     state = context.user_data.get("crypto_withdraw")
     if not state:
         return
+    if is_withdraw_method_disabled("crypto", state.get("network", "")):
+        context.user_data.pop("crypto_withdraw", None)
+        await update.message.reply_text("⛔ هذه الطريقة غير متاحة حالياً.",
+                                        reply_markup=kb_single("🔙 القائمة الرئيسية", "main_menu"))
+        return
     state["target"] = text
     state["stage"] = "awaiting_amount"
     info = state["info"]
@@ -645,6 +659,11 @@ async def crypto_handle_binance_id(update: Update, context: ContextTypes.DEFAULT
     state = context.user_data.get("crypto_withdraw")
     if not state:
         return
+    if is_withdraw_method_disabled("crypto", state.get("network", "")):
+        context.user_data.pop("crypto_withdraw", None)
+        await update.message.reply_text("⛔ هذه الطريقة غير متاحة حالياً.",
+                                        reply_markup=kb_single("🔙 القائمة الرئيسية", "main_menu"))
+        return
     state["target"] = text
     state["stage"] = "awaiting_amount"
     info = state["info"]
@@ -667,6 +686,11 @@ async def crypto_amount_input(update: Update, context: ContextTypes.DEFAULT_TYPE
     state = context.user_data.get("crypto_withdraw")
     if not state or state.get("stage") != "awaiting_amount":
         return False
+    if is_withdraw_method_disabled("crypto", state.get("network", "")):
+        context.user_data.pop("crypto_withdraw", None)
+        await update.message.reply_text("⛔ هذه الطريقة غير متاحة حالياً.",
+                                        reply_markup=kb_single("🔙 القائمة الرئيسية", "main_menu"))
+        return True
     text = update.message.text.strip() if update.message.text else ""
     if text.casefold() in {"إلغاء", "الغاء", "cancel", "отмена"}:
         context.user_data.pop("crypto_withdraw", None)
@@ -773,7 +797,13 @@ async def master_balances_menu(update: Update, context: ContextTypes.DEFAULT_TYP
                                       reply_markup=kb_single("🔙 القائمة الرئيسية", "main_menu"))
         return
     balance = spendable_balance_cents(user_data) / 100
-    options = get_master_balance_config()
+    options = get_active_master_balance_config()
+    if not options:
+        await query.edit_message_text(
+            "🎖️ <b>ماستر وأرصدة</b>\n\n⛔ هذا القسم غير متاح حالياً.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb_single("🔙 قسم السحب", "withdraw_store"))
+        return
     buttons = []
     for key, info in options.items():
         rate_int = int(info['rate'])
@@ -812,6 +842,9 @@ async def master_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not info:
         await query.answer("⚠️", show_alert=True)
         return
+    if is_withdraw_method_disabled("master", key):
+        await query.answer("⛔ هذا الخيار غير متاح حالياً.", show_alert=True)
+        return
     user_data = get_user(uid)
     balance = spendable_balance_cents(user_data) / 100
     min_units = MASTER_BALANCE_MIN_UNITS
@@ -849,6 +882,11 @@ async def master_quantity_input(update: Update, context: ContextTypes.DEFAULT_TY
     state = context.user_data.get("master_balance")
     if not state or state.get("stage") != "awaiting_quantity":
         return False
+    if is_withdraw_method_disabled("master", state.get("key", "")):
+        context.user_data.pop("master_balance", None)
+        await update.message.reply_text("⛔ هذا الخيار غير متاح حالياً.",
+                                        reply_markup=kb_single("🔙 القائمة الرئيسية", "main_menu"))
+        return True
     text = update.message.text.strip() if update.message.text else ""
     if text.casefold() in {"إلغاء", "الغاء", "cancel", "отмена"}:
         context.user_data.pop("master_balance", None)
@@ -1059,19 +1097,26 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
     config = load_config()
     categories = config.get("store_categories", [])
     lion_visible = config.get("tg_lion_store_visible", True)
+    master_on = bool(get_active_master_balance_config())
+    crypto_on = bool(get_active_crypto_withdrawals())
     if not categories and not lion_visible:
-        buttons = [("🎖️ ماستر وأرصدة", "master_balances_menu"),
-                   ("💎 سحب عملات رقمية", "crypto_withdraw_menu"),
-                   ("🔙 القائمة الرئيسية", "main_menu")]
+        buttons = []
+        if master_on:
+            buttons.append(("🎖️ ماستر وأرصدة", "master_balances_menu"))
+        if crypto_on:
+            buttons.append(("💎 سحب عملات رقمية", "crypto_withdraw_menu"))
+        buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
         await send_message("🛒 *قسم السحب*\nاختر الفئة:",
                            parse_mode=ParseMode.MARKDOWN,
                            reply_markup=kb_vertical(buttons))
         return
     buttons = [(f"📂 {cat['name']}", f"user_category:{cat['id']}") for cat in categories]
-    buttons.append(("🎖️ ماستر وأرصدة", "master_balances_menu"))
+    if master_on:
+        buttons.append(("🎖️ ماستر وأرصدة", "master_balances_menu"))
     if lion_visible:
         buttons.append(("🌍 حسابات لكل الدول", "tg_lion_catalog"))
-    buttons.append(("💎 سحب عملات رقمية", "crypto_withdraw_menu"))
+    if crypto_on:
+        buttons.append(("💎 سحب عملات رقمية", "crypto_withdraw_menu"))
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
     await send_message("🛒 *قسم السحب*\nاختر الفئة:",
                        parse_mode=ParseMode.MARKDOWN,
@@ -1669,8 +1714,8 @@ async def referral_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = (f"🔗 *رابط الإحالة*\n\n"
            f"📊 *إحصائياتك:*\n💰 المكافآت: ${float(user_data.get('referral_earnings', 0.0)):.2f}\n"
            f"👥 عدد الإحالات: {user_data.get('total_referrals', 0)}\n\n"
-           f"ينضم صديقك للقنوات ويفعّل البوت الأول، ويجب أن يكون جديداً في البوتين. "
-           f"تحصل على *${bonus:.2f}* مرة واحدة فقط عن كل شخص:\n`{link}`")
+           f"شارك رابط إحالتك واجعل العضو يكمل العمليات المطلوبة لتحصل على *${bonus:.2f}* "
+           f"عن كل شخص:\n`{link}`")
     buttons = [("📋 نسخ رابط الإحالة", f"copy_referral:{referral_code}")]
     if get_ref_contest().get("active"):
         buttons.append(("🏆 مسابقة الإحالات", "rc_view"))

@@ -277,7 +277,9 @@ VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
 BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 
 PAGE_SIZE = 8
-LEAVE_HOLD_SECONDS = 24 * 60 * 60
+LEAVE_HOLD_LEGACY_SECONDS = 24 * 60 * 60   # الحسابات القديمة المسجلة بدون hold_seconds
+DEFAULT_LEAVE_HOLD_HOURS = 48               # الافتراضي (يغيّره المالك من الإعدادات)
+LEAVE_HOLD_SECONDS = DEFAULT_LEAVE_HOLD_HOURS * 60 * 60
 LEAVE_HOLD_48H_SECONDS = 48 * 60 * 60
 IMAP_RATE_LIMIT_SECONDS = 60
 AUTO_VERIFY_ENABLED = True
@@ -1399,9 +1401,12 @@ def t(user_id: int, key: str, **kwargs) -> str:
         or key
     )
     try:
-        return text.format(**kwargs)
+        text = text.format(**kwargs)
     except (KeyError, IndexError):
-        return text
+        pass
+    if "§H§" in text:
+        text = text.replace("§H§", str(get_leave_hold_hours()))
+    return text
 
 
 # ==================== AUTO-BAN HELPERS ====================
@@ -2943,9 +2948,53 @@ CRYPTO_WITHDRAWALS: Dict[str, Dict[str, Any]] = {
 }
 
 
+# ---- تشغيل/إيقاف طرق السحب (يتحكم بها المالك) ----
+# تُخزَّن في config["disabled_withdraw_methods"] كقائمة نصوص: "crypto:binance" أو "master:master".
+def get_leave_hold_hours() -> int:
+    """مدة حجز الحسابات (بالساعات) قبل القبول النهائي، يغيّرها المالك. الافتراضي 48."""
+    try:
+        hours = int(load_config().get("leave_hold_hours", DEFAULT_LEAVE_HOLD_HOURS))
+    except Exception:
+        hours = DEFAULT_LEAVE_HOLD_HOURS
+    return hours if 1 <= hours <= 720 else DEFAULT_LEAVE_HOLD_HOURS
+
+
+def get_leave_hold_seconds() -> int:
+    return get_leave_hold_hours() * 3600
+
+
+def is_withdraw_method_disabled(kind: str, key: str) -> bool:
+    try:
+        disabled = load_config().get("disabled_withdraw_methods", []) or []
+    except Exception:
+        disabled = []
+    if kind == "master":
+        key = "all"  # مفتاح واحد يتحكم بقسم «ماستر وأرصدة» كاملاً
+    return f"{kind}:{key}" in disabled
+
+
+def set_withdraw_method_disabled(kind: str, key: str, disabled: bool) -> None:
+    config = load_config()
+    items = [x for x in (config.get("disabled_withdraw_methods", []) or []) if isinstance(x, str)]
+    if kind == "master":
+        key = "all"
+    tag = f"{kind}:{key}"
+    if disabled and tag not in items:
+        items.append(tag)
+    if not disabled:
+        items = [x for x in items if x != tag]
+    config["disabled_withdraw_methods"] = items
+    save_config(config)
+
+
+def get_active_crypto_withdrawals() -> Dict[str, Dict[str, Any]]:
+    return {k: v for k, v in CRYPTO_WITHDRAWALS.items()
+            if not is_withdraw_method_disabled("crypto", k)}
+
+
 def crypto_menu_keyboard() -> InlineKeyboardMarkup:
     rows = []
-    for key, info in CRYPTO_WITHDRAWALS.items():
+    for key, info in get_active_crypto_withdrawals().items():
         label = f"{info['emoji']} {info['name']} | حد ${info['min']:.2f} | عمولة ${info['fee']:.2f}"
         rows.append([InlineKeyboardButton(label[:64], callback_data=f"crypto_pick:{key}")])
     rows.append([InlineKeyboardButton("🔙 قسم السحب", callback_data="withdraw_store")])
@@ -2983,6 +3032,12 @@ def get_master_balance_config() -> Dict[str, Dict[str, Any]]:
             "price": round(1.0 / rate, 8),  # سعر الوحدة بالدولار
         }
     return result
+
+
+def get_active_master_balance_config() -> Dict[str, Dict[str, Any]]:
+    """نفس get_master_balance_config لكن بدون العناصر التي أوقفها المالك."""
+    return {k: v for k, v in get_master_balance_config().items()
+            if not is_withdraw_method_disabled("master", k)}
 
 
 __all__ = [name for name in globals() if not name.startswith("__")]

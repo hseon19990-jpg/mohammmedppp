@@ -591,13 +591,15 @@ async def admin_accept_completed(update: Update, context: ContextTypes.DEFAULT_T
     if recovery_check_applies(uid) and not _req.get("recovery_verified"):
         await admin_recovery_step(update, context, target_uid, token)
         return
-    await admin_verify_and_store(update, context, target_uid, index, hold_seconds=LEAVE_HOLD_SECONDS)
+    await admin_verify_and_store(update, context, target_uid, index, hold_seconds=get_leave_hold_seconds())
 
 
 async def admin_verify_and_store(update: Update, context: ContextTypes.DEFAULT_TYPE,
                                   target_uid: int, index: int,
-                                  hold_seconds: int = LEAVE_HOLD_SECONDS):
+                                  hold_seconds: Optional[int] = None):
     from telegram_bot.members import schedule_leave_check
+    if hold_seconds is None:
+        hold_seconds = get_leave_hold_seconds()
     admin_id = update.effective_user.id
     reply_target = update.effective_message
     user_data = get_user(target_uid)
@@ -1082,7 +1084,7 @@ async def approve_request_owner(update: Update, context: ContextTypes.DEFAULT_TY
                                       reply_markup=kb_single(t(uid, "appr_btn_pending"), "view_pending:0"))
         return
     index, _ = match
-    await admin_verify_and_store(update, context, target_uid, index, hold_seconds=LEAVE_HOLD_SECONDS)
+    await admin_verify_and_store(update, context, target_uid, index, hold_seconds=get_leave_hold_seconds())
 
 
 async def owner_show_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1866,7 +1868,7 @@ async def hold_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE):
         time_display = t(uid, "msg_unknown")
         try:
             dt = datetime.fromisoformat(approval_time)
-            time_left = 86400 - (datetime.now(timezone.utc) - dt).total_seconds()
+            time_left = int(acc.get("hold_seconds", LEAVE_HOLD_LEGACY_SECONDS)) - (datetime.now(timezone.utc) - dt).total_seconds()
             if time_left > 0:
                 time_display = t(uid, "accounts_time_left", h=int(time_left//3600), m=int((time_left%3600)//60))
             else:
@@ -2716,7 +2718,7 @@ def _acc_release_dt(acc: dict):
     if dt is None:
         base = parse_iso_datetime(acc.get("approval_time"))
         if base is not None:
-            dt = base + timedelta(seconds=int(acc.get("hold_seconds", LEAVE_HOLD_SECONDS)))
+            dt = base + timedelta(seconds=int(acc.get("hold_seconds", LEAVE_HOLD_LEGACY_SECONDS)))
     return dt
 
 
@@ -2894,6 +2896,66 @@ async def unfreeze_do(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await schedule_leave_check(context, int(target_uid), email, rel_iso)
     await query.answer(f"🔥 تم فتح التجميد لـ {count} حساب", show_alert=True)
     await freeze_menu(update, context)
+
+
+# ==================== تطبيق مدة الحجز على الحسابات المحجوزة حالياً ====================
+async def hold_hours_apply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query.from_user.id != OWNER_ID:
+        await query.answer("🚫", show_alert=True)
+        return
+    hours = get_leave_hold_hours()
+    await query.edit_message_text(
+        f"⏩ <b>تطبيق مدة الحجز على الحسابات المحجوزة حالياً</b>\n\n"
+        f"سيُعاد حساب موعد تحرير كل حساب محجوز (غير المجمّد) ليكون "
+        f"<code>{hours}</code> ساعة من وقت قبوله.\n"
+        "الحسابات التي مضى عليها هذا الوقت أصلاً لا تتغير.\n\nهل تريد المتابعة؟",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_vertical([
+            ("✅ نعم، طبّق", "hold_hours_apply_do"),
+            ("🔙 إلغاء", "hold_hours_settings"),
+        ]))
+
+
+async def hold_hours_apply_do(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from telegram_bot.members import schedule_leave_check
+    query = update.callback_query
+    if query.from_user.id != OWNER_ID:
+        await query.answer("🚫", show_alert=True)
+        return
+    new_secs = get_leave_hold_seconds()
+    now = datetime.now(timezone.utc)
+    count = 0
+    users = load_json(USERS_DB)
+    for target_uid, enc in users.items():
+        data = decrypt_user_data(enc)
+        changed = False
+        to_schedule = []
+        for acc in data.get("approved_accounts", []) or []:
+            if not _is_hold_acc(acc) or acc.get("frozen"):
+                continue
+            base = parse_iso_datetime(acc.get("approval_time"))
+            if base is None:
+                continue
+            rel = base + timedelta(seconds=new_secs)
+            if rel <= now:
+                continue
+            cur = _acc_release_dt(acc)
+            if cur is not None and abs((rel - cur).total_seconds()) < 60 \
+                    and int(acc.get("hold_seconds", 0) or 0) == new_secs:
+                continue
+            acc["hold_seconds"] = new_secs
+            acc["release_at"] = rel.isoformat()
+            to_schedule.append((acc.get("email", ""), rel.isoformat()))
+            changed = True
+            count += 1
+        if changed:
+            save_user(int(target_uid), data)
+            for email, rel_iso in to_schedule:
+                await schedule_leave_check(context, int(target_uid), email, rel_iso)
+    await query.answer(f"✅ تم تحديث {count} حساب محجوز", show_alert=True)
+    from telegram_bot.owner import hold_hours_settings
+    await hold_hours_settings(update, context)
 
 
 # ==================== REJECTED SECTION (موحّد للمالك والأدمن) ====================
@@ -3192,7 +3254,7 @@ async def rej_accept(update: Update, context: ContextTypes.DEFAULT_TYPE):
     res = await _rej_revive_or_report(update, context, target_uid, token, actor_id)
     if res is None:
         return
-    await admin_verify_and_store(update, context, target_uid, res[0], hold_seconds=LEAVE_HOLD_SECONDS)
+    await admin_verify_and_store(update, context, target_uid, res[0], hold_seconds=get_leave_hold_seconds())
 
 
 async def rej_reject(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3351,7 +3413,7 @@ async def admin_recovery_finish(update: Update, context: ContextTypes.DEFAULT_TY
         f"📧 <code>{tg_html_escape(request.get('email', ''))}</code>\n"
         f"🔑 <code>{tg_html_escape(request.get('password', ''))}</code>\n"
         f"📮 بريد الاسترداد: <code>{tg_html_escape(rec.get('email', ''))}</code>\n\n"
-        f"💰 سعر العضو: <b>${amount:.2f}</b> (خطوتان فقط، يُحجز 24 ساعة ثم يتحرر تلقائياً بدون فحص ثانٍ)\n"
+        f"💰 سعر العضو: <b>${amount:.2f}</b> (خطوتان فقط، يُحجز {get_leave_hold_hours()} ساعة ثم يتحرر تلقائياً بدون فحص ثانٍ)\n"
         f"👮 مكافأتك: <b>${bonus:.2f}</b>\n\n"
         "سيذهب الإيميل إلى قسم «بريد الاسترداد» عند المالك بصيغة إيميل:باسورد:بريد_الاسترداد.",
         parse_mode=ParseMode.HTML,
@@ -3391,8 +3453,8 @@ async def admin_recovery_finish_ok(update: Update, context: ContextTypes.DEFAULT
         "completed_by_admin": admin_id, "completed_by_admin_name": admin_name,
         "completed_by_admin_username": admin_username, "completed_at": now.isoformat(),
         "timestamp": now.isoformat(), "approval_time": now.isoformat(),
-        "release_at": (now + timedelta(seconds=LEAVE_HOLD_SECONDS)).isoformat(),
-        "hold_seconds": LEAVE_HOLD_SECONDS,
+        "release_at": (now + timedelta(seconds=get_leave_hold_seconds())).isoformat(),
+        "hold_seconds": get_leave_hold_seconds(),
         "acceptance_mode": "recovery_finish", "recovery_finish": True,
         "recovery_mail": rec.get("email", ""), "recovery_finished_at": now.isoformat(),
         "skip_recheck": True,           # لا يوجد App Password: يتحرر بعد 24 ساعة بدون فحص IMAP ثانٍ
@@ -3413,7 +3475,7 @@ async def admin_recovery_finish_ok(update: Update, context: ContextTypes.DEFAULT
     user_data["total_approved_emails"] = int(user_data.get("total_approved_emails", 0)) + 1
     pending.pop(index)
     user_data["pending_requests"] = pending
-    add_transaction(user_data, "hold", amount, f"Finished (recovery only) by admin {admin_id} - hold 24h", email)
+    add_transaction(user_data, "hold", amount, f"Finished (recovery only) by admin {admin_id} - hold {get_leave_hold_hours()}h", email)
     register_approval_reset(user_data)
     save_user(target_uid, user_data)
     record_admin_activity(admin_id, "accept")
@@ -3433,7 +3495,7 @@ async def admin_recovery_finish_ok(update: Update, context: ContextTypes.DEFAULT
     try:
         await context.bot.send_message(
             chat_id=target_uid,
-            text=t(target_uid, "member_account_verified_msg", email=email, amount=amount, hours=LEAVE_HOLD_SECONDS // 3600),
+            text=t(target_uid, "member_account_verified_msg", email=email, amount=amount, hours=get_leave_hold_seconds() // 3600),
             parse_mode=ParseMode.MARKDOWN)
     except Exception:
         pass
@@ -3450,7 +3512,7 @@ async def admin_recovery_finish_ok(update: Update, context: ContextTypes.DEFAULT
         context.user_data.pop(k, None)
     await query.edit_message_text(
         f"✅ تم إنهاء <code>{tg_html_escape(email)}</code> ببريد الاسترداد.\n"
-        f"💰 العضو: ${amount:.2f} (24 ساعة) | 👮 مكافأتك: ${bonus:.2f}",
+        f"💰 العضو: ${amount:.2f} ({get_leave_hold_hours()} ساعة) | 👮 مكافأتك: ${bonus:.2f}",
         parse_mode=ParseMode.HTML,
         reply_markup=kb_single(t(admin_id, "appr_btn_requests"), "admin_requests:0"))
 

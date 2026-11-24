@@ -414,7 +414,7 @@ def build_balance_trace(member_id: int) -> str:
          f"👤 {tg_html_escape(name)} — <code>{member_id}</code>", "",
          f"💵 <b>الرصيد الحالي:</b> <code>${balance:.2f}</code>"]
     if hold > 0:
-        L.append(f"🔒 معلّق (24 ساعة): <code>${hold:.2f}</code>")
+        L.append(f"🔒 معلّق ({get_leave_hold_hours()} ساعة): <code>${hold:.2f}</code>")
     L += ["", "📥 <b>من أين جاء الرصيد:</b>"]
     for key, label in _TIER_LABELS.items():
         n, amt, n_old, n_new = released[key]
@@ -460,7 +460,7 @@ def build_balance_trace(member_id: int) -> str:
         L += ["", "⏳ <b>لم يدخل الرصيد بعد:</b>"]
         for key, label in _TIER_LABELS.items():
             if holding[key][0]:
-                L.append(f"🔒 {label}: <b>{holding[key][0]}</b> = ${holding[key][1]:.2f} (فترة 24 ساعة)")
+                L.append(f"🔒 {label}: <b>{holding[key][0]}</b> = ${holding[key][1]:.2f} (فترة {get_leave_hold_hours()} ساعة)")
             if pending_by[key][0]:
                 L.append(f"🕓 {label}: <b>{pending_by[key][0]}</b> = ${pending_by[key][1]:.2f} (قيد المراجعة)")
     try:
@@ -688,7 +688,7 @@ def _format_record_status(record_type: str, rec: dict) -> str:
         if rec.get("rejected_at_24h"):
             return "🔴 مرفوض بعد فحص 24 ساعة"
         if rec.get("approved_with_leave") and not rec.get("leave_confirmed"):
-            return "🟡 مقبول — رصيد معلّق (24 ساعة)"
+            return f"🟡 مقبول — رصيد معلّق ({get_leave_hold_hours()} ساعة)"
         if rec.get("approved_with_leave") and rec.get("leave_confirmed"):
             return "🟢 مقبول — تم تحويل الرصيد"
         return "🟢 مقبول"
@@ -1084,6 +1084,8 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("💰 أسعار المستويات", "set_tier_prices"),
         ("💱 أسعار ماستر/آسيا/أثير", "master_rate_settings"),
         ("🛒 حدود السحب", "withdraw_settings"),
+        ("🔌 تشغيل/إيقاف طرق السحب", "wd_methods"),
+        ("⏳ مدة حجز الحسابات", "hold_hours_settings"),
         ("🎁 إعدادات الهدية اليومية", "daily_gift_settings"),
         ("📋 الطلبات", "approval_requests"),
         ("🔍 البحث عن طلب", "search_orders_menu"),
@@ -1118,6 +1120,113 @@ async def toggle_maintenance(update: Update, context: ContextTypes.DEFAULT_TYPE)
     config["maintenance_mode"] = not bool(config.get("maintenance_mode", False))
     save_config(config)
     await owner_panel(update, context)
+
+
+# ==================== ACCOUNT HOLD DURATION ====================
+async def hold_hours_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    context.user_data.pop("mode", None)
+    hours = get_leave_hold_hours()
+    await query.edit_message_text(
+        "⏳ <b>مدة حجز الحسابات</b>\n\n"
+        f"المدة الحالية: <code>{hours}</code> ساعة\n\n"
+        "هي المدة التي يُحجز فيها الحساب بعد قبوله، ثم يُفحص ويُقبل نهائياً.\n"
+        "التغيير يسري على الحسابات التي تُقبل بعد الآن فقط، أما الحسابات المحجوزة حالياً فتبقى بمدتها.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_vertical([
+            ("✏️ تغيير المدة", "hold_hours_edit"),
+            ("⏩ تطبيقها على الحسابات المحجوزة حالياً", "hold_hours_apply"),
+            ("🔙 إعدادات المالك", "owner_panel"),
+        ]))
+
+
+async def hold_hours_edit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    context.user_data["mode"] = "hold_hours_input"
+    await query.edit_message_text(
+        f"⏳ <b>تغيير مدة الحجز</b>\n\nالمدة الحالية: <code>{get_leave_hold_hours()}</code> ساعة\n\n"
+        "أرسل عدد الساعات الجديد (من 1 إلى 720)، مثلاً: <code>48</code>\n\n<i>أو 'إلغاء'</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_single("🔙 إلغاء", "hold_hours_settings"))
+
+
+async def handle_hold_hours_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        context.user_data.pop("mode", None)
+        return
+    text = (update.message.text or "").strip()
+    if text.casefold() in {"إلغاء", "الغاء", "cancel", "отмена"}:
+        context.user_data.pop("mode", None)
+        await update.message.reply_text("❌ تم الإلغاء.",
+                                        reply_markup=kb_single("🔙 مدة الحجز", "hold_hours_settings"))
+        return
+    try:
+        hours = int(float(text))
+        if not 1 <= hours <= 720:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("⚠️ أرسل رقماً صحيحاً من 1 إلى 720.")
+        return
+    config = load_config()
+    config["leave_hold_hours"] = hours
+    save_config(config)
+    context.user_data.pop("mode", None)
+    await update.message.reply_text(
+        f"✅ تم تغيير مدة حجز الحسابات إلى <code>{hours}</code> ساعة.\n"
+        "تسري على الحسابات التي تُقبل من الآن.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_single("🔙 مدة الحجز", "hold_hours_settings"))
+
+
+# ==================== WITHDRAW METHODS ON/OFF ====================
+async def withdraw_methods_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """شاشة المالك: إيقاف/إرجاع Binance Pay وماستر/آسيا/أثير."""
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    buttons = []
+    lines = ["🔌 <b>تشغيل/إيقاف طرق السحب</b>", "",
+             "اضغط على الطريقة لإيقافها أو إرجاعها:", ""]
+    binance = CRYPTO_WITHDRAWALS.get("binance")
+    if binance:
+        off = is_withdraw_method_disabled("crypto", "binance")
+        state = "⛔ متوقف" if off else "✅ يعمل"
+        lines.append(f"{binance['emoji']} {binance['name']}: {state}")
+        buttons.append((f"{binance['emoji']} {binance['name']} — {'إرجاع' if off else 'إيقاف'}",
+                        "wd_toggle:crypto:binance"))
+    off = is_withdraw_method_disabled("master", "all")
+    state = "⛔ متوقف" if off else "✅ يعمل"
+    lines.append(f"🎖️ ماستر وأرصدة: {state}")
+    buttons.append((f"🎖️ ماستر — {'إرجاع' if off else 'إيقاف'}", "wd_toggle:master:all"))
+    buttons.append(("🔙 إعدادات المالك", "owner_panel"))
+    await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML,
+                                  reply_markup=kb_vertical(buttons))
+
+
+async def toggle_withdraw_method(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    try:
+        _, kind, key = (query.data or "").split(":", 2)
+    except ValueError:
+        await query.answer("⚠️", show_alert=True)
+        return
+    valid = (kind == "crypto" and key in CRYPTO_WITHDRAWALS) or \
+            (kind == "master" and key == "all")
+    if not valid:
+        await query.answer("⚠️", show_alert=True)
+        return
+    set_withdraw_method_disabled(kind, key, not is_withdraw_method_disabled(kind, key))
+    await withdraw_methods_settings(update, context)
 
 
 # ==================== MASTER RATE SETTINGS ====================
