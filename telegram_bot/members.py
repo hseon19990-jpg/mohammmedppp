@@ -839,6 +839,7 @@ async def add_account_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "approved_with_leave": True, "leave_confirmed": False,
             "auto_verified": True, "auto_approved": True,
             "account_type": "old", "acceptance_mode": "automatic",
+            "needs_imap_review": True,
             "admin_bonus_status": "not_applicable",
             "verification": {
                 "level": verify_result["level"], "badge": verify_result["badge"],
@@ -861,6 +862,7 @@ async def add_account_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
         save_sessions()
         try:
             await schedule_leave_check(context, uid, str(session.email), account_record["release_at"])
+            schedule_imap_prealert(context.job_queue, uid, str(session.email), account_record["release_at"])
             await check_contest_award(context, uid)
         except Exception:
             pass
@@ -1471,6 +1473,7 @@ async def handle_sell_new_email_app_pass(update: Update, context: ContextTypes.D
         "approved_with_leave": True, "leave_confirmed": False,
         "auto_verified": True, "auto_approved": True,
         "account_type": "new", "acceptance_mode": "automatic",
+        "needs_imap_review": True,
         "admin_bonus_status": "not_applicable",
         "verification": {
             "level": verify_result["level"], "badge": verify_result["badge"],
@@ -1498,6 +1501,7 @@ async def handle_sell_new_email_app_pass(update: Update, context: ContextTypes.D
 
     try:
         await schedule_leave_check(context, uid, str(creds["email"]), account_record["release_at"])
+        schedule_imap_prealert(context.job_queue, uid, str(creds["email"]), account_record["release_at"])
         await check_contest_award(context, uid)
     except Exception:
         pass
@@ -1664,6 +1668,35 @@ async def send_leave_video_to_user(context: ContextTypes.DEFAULT_TYPE, user_id: 
     return False
 
 
+def schedule_imap_prealert(job_queue, user_id: int, email: str, release_at: Optional[str]):
+    """تنبيه المشرفين قبل 5 دقائق من موعد التسليم إن لم يُراجَع حساب الـ IMAP بعد."""
+    release_time = parse_iso_datetime(release_at)
+    if release_time is None:
+        return
+    job_name = f"imap_pre_{user_id}_{email}"
+    for job in job_queue.get_jobs_by_name(job_name):
+        job.schedule_removal()
+    delay = (release_time - datetime.now(timezone.utc)).total_seconds() - IMAP_PREALERT_SECONDS
+    if delay <= 0:
+        return
+    job_queue.run_once(callback=imap_prealert_job, when=delay,
+                       data={"user_id": user_id, "email": email}, name=job_name)
+
+
+async def imap_prealert_job(context: ContextTypes.DEFAULT_TYPE):
+    data = context.job.data
+    user_id, email = data["user_id"], data["email"]
+    user_data = get_user(user_id)
+    for acc in user_data.get("approved_accounts", []) or []:
+        if normalize_email(acc.get("email", "")) != normalize_email(email):
+            continue
+        if acc.get("needs_imap_review") and not acc.get("leave_confirmed") \
+                and not acc.get("rejected_at_24h") \
+                and (acc.get("imap_review") or {}).get("status") != "accepted":
+            await notify_admins_imap_review(context, user_id, email, "soon")
+        return
+
+
 async def schedule_leave_check(context: ContextTypes.DEFAULT_TYPE, user_id: int,
                                 email: str, release_at: Optional[str] = None):
     job_name = f"leave_check_{user_id}_{email}"
@@ -1709,6 +1742,22 @@ async def check_leave_status(context: ContextTypes.DEFAULT_TYPE):
         accounts[account_idx] = account
         user_data["approved_accounts"] = accounts
         save_user(user_id, user_data)
+        return
+    # 📬 حساب الـ 4 خطوات: لا يُسلَّم قبل أن يقبله مشرف. إن انتهت المدة دون قبول يُنبَّه المشرفون ويبقى محجوزاً
+    if account.get("needs_imap_review") \
+            and (account.get("imap_review") or {}).get("status") != "accepted":
+        now_utc = datetime.now(timezone.utc)
+        last_alert = parse_iso_datetime(account.get("imap_alert_at"))
+        if last_alert is None or (now_utc - last_alert).total_seconds() >= IMAP_REALERT_SECONDS - 600:
+            account["imap_alert_at"] = now_utc.isoformat()
+            accounts[account_idx] = account
+            user_data["approved_accounts"] = accounts
+            save_user(user_id, user_data)
+            await notify_admins_imap_review(
+                context, user_id, email, "overdue",
+                max(1, int(account.get("hold_seconds", LEAVE_HOLD_LEGACY_SECONDS)) // 3600))
+        await schedule_leave_check(context, user_id, email,
+                                   (now_utc + timedelta(seconds=IMAP_REALERT_SECONDS)).isoformat())
         return
     price = float(account.get("amount", 0.0))
     hold_hours = max(1, int(account.get("hold_seconds", LEAVE_HOLD_LEGACY_SECONDS)) // 3600)
@@ -1986,6 +2035,9 @@ async def restore_leave_checks(application: Application):
                 when=max(0, (release_at - now).total_seconds()),
                 data={"user_id": int(user_id), "email": email, "release_at": release_at.isoformat()},
                 name=job_name)
+            if account.get("needs_imap_review") \
+                    and (account.get("imap_review") or {}).get("status") != "accepted":
+                schedule_imap_prealert(application.job_queue, int(user_id), email, release_at.isoformat())
     if changed:
         save_json(USERS_DB, users)
     load_sessions_from_disk()

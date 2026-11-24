@@ -166,12 +166,18 @@ async def admin_requests(update: Update, context: ContextTypes.DEFAULT_TYPE):
     items = _collect_admin_requests()
     # الإيميل الذي رفضه هذا الأدمن يختفي عنده ويبقى عند بقية الأدمنية
     items = [r for r in items if not admin_already_rejected(r, uid)]
+    items = items + _collect_imap_review_items()   # حسابات الـ 4 خطوات ضمن نفس القائمة
     if not items:
         await query.edit_message_text(t(uid, "appr_empty"),
                                       reply_markup=kb_single(t(uid, "admin_btn_settings"), "admin_settings"))
         return
 
     def label(req):
+        if req.get("kind") == "imap":
+            em = req.get("email", "")
+            em = em[:18] + "..." if len(em) > 18 else em
+            return (f"📬 {em} — ${float(req.get('amount', 0.0)):.2f}",
+                    f"imap_rv:{req['user_id']}:{account_callback_token(req.get('email', ''))}")
         if req.get("has_app_pass"):
             tier_icon = "🟢"
         elif req.get("has_totp"):
@@ -1464,7 +1470,9 @@ async def execute_reject_approved_reason(update: Update, context: ContextTypes.D
 
 async def finalize_approved_rejection(update: Update, context: ContextTypes.DEFAULT_TYPE,
                                        target_uid: int, index: int, account: dict,
-                                       reason: str, reason_text: str = ""):
+                                       reason: str, reason_text: str = "",
+                                       back_cb: Optional[str] = None,
+                                       imap_review_bonus: bool = False):
     admin_id = update.effective_user.id
     user_data = get_user(target_uid)
     accounts = user_data.get("approved_accounts", [])
@@ -1516,8 +1524,17 @@ async def finalize_approved_rejection(update: Update, context: ContextTypes.DEFA
     except Exception:
         pass
 
-    for key in ("reject_approved_uid", "reject_approved_token", "step"):
+    for key in ("reject_approved_uid", "reject_approved_token", "step",
+                "reject_approved_back", "reject_approved_imap_bonus"):
         context.user_data.pop(key, None)
+    if imap_review_bonus:
+        await _pay_imap_review_bonus_now(context, admin_id, email)
+    if back_cb:
+        await update.effective_message.reply_text(
+            t(admin_id, "appr_reject_success", email=email),
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=kb_single("🔙 الطلبات", back_cb))
+        return
     await update.effective_message.reply_text(
         t(admin_id, "appr_reject_success", email=email),
         parse_mode=ParseMode.MARKDOWN,
@@ -1537,7 +1554,10 @@ async def handle_reject_approved_reason_text(update: Update, context: ContextTyp
         await update.message.reply_text(t(uid, "appr_not_found"))
         return
     index, account = match
-    await finalize_approved_rejection(update, context, target_uid, index, account, "other", update.message.text.strip())
+    await finalize_approved_rejection(
+        update, context, target_uid, index, account, "other", update.message.text.strip(),
+        back_cb=context.user_data.get("reject_approved_back"),
+        imap_review_bonus=bool(context.user_data.get("reject_approved_imap_bonus")))
 
 
 async def new_totp_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2896,6 +2916,211 @@ async def unfreeze_do(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await schedule_leave_check(context, int(target_uid), email, rel_iso)
     await query.answer(f"🔥 تم فتح التجميد لـ {count} حساب", show_alert=True)
     await freeze_menu(update, context)
+
+
+# ==================== IMAP: مراجعة المشرف لحسابات الـ 4 خطوات ====================
+IMAP_REVIEW_WARNING = "⚠️ أيها المشرف، تأكد من صحة معلومات الحساب 100%، وأي خطأ في تقديرك ستُعاقب عليه."
+
+
+def get_imap_review_bonus() -> float:
+    """مكافأة المشرف عن كل حساب IMAP يراجعه (الدقة بالسنت: 0.01 = سنت واحد)."""
+    try:
+        return round(float(load_config().get("imap_review_bonus", 0.01)), 2)
+    except Exception:
+        return 0.01
+
+
+def _is_imap_review_candidate(acc: dict) -> bool:
+    return bool(acc.get("auto_approved") and acc.get("has_app_pass")
+                and _is_hold_acc(acc) and not acc.get("imap_review"))
+
+
+async def _pay_imap_review_bonus_now(context, admin_id: int, email: str):
+    """مكافأة مباشرة للمشرف عند الرفض (لا توجد فترة حجز بعد الرفض)."""
+    bonus = get_imap_review_bonus()
+    if bonus <= 0 or admin_id == OWNER_ID:
+        return
+    try:
+        admin_data = get_user(admin_id)
+        admin_data["admin_received_balance"] = round(
+            float(admin_data.get("admin_received_balance", 0.0)) + bonus, 2)
+        add_transaction(admin_data, "admin_bonus_release", bonus,
+                        f"IMAP review bonus for {email}", email)
+        save_user(admin_id, admin_data)
+    except Exception:
+        logger.exception("Failed to pay IMAP review bonus")
+
+
+def _collect_imap_review_items() -> List[dict]:
+    users = load_json_readonly(USERS_DB)
+    items = []
+    for uid, ud in users.items():
+        for acc in ud.get("approved_accounts", []) or []:
+            if _is_imap_review_candidate(acc):
+                items.append({"kind": "imap", "user_id": uid, "email": acc.get("email", ""),
+                              "amount": float(acc.get("amount", 0.0)),
+                              "approval_time": acc.get("approval_time", "")})
+    items.sort(key=lambda x: x.get("approval_time") or "")
+    return items
+
+
+async def imap_review_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # قائمة واحدة: حسابات IMAP تظهر ضمن «الطلبات»
+    await admin_requests(update, context)
+
+
+def _imap_find(target_uid: int, token: str):
+    user_data = get_user(target_uid)
+    match = find_approved_account(user_data, token)
+    return user_data, match
+
+
+async def imap_review_detail(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    uid = query.from_user.id
+    if not is_admin_or_owner(uid):
+        await query.answer("🚫", show_alert=True)
+        return
+    _, uid_s, token = query.data.split(":", 2)
+    target_uid = int(uid_s)
+    user_data, match = _imap_find(target_uid, token)
+    if match is None or not _is_imap_review_candidate(match[1]):
+        await query.answer("⚠️ هذا الحساب لم يعد متاحاً للمراجعة.", show_alert=True)
+        await imap_review_list_after(update, context)
+        return
+    acc = match[1]
+    code = ""
+    try:
+        secret = re.sub(r"\s+", "", str(acc.get("totp", "")))
+        if secret:
+            code = pyotp.TOTP(secret).now()
+    except Exception:
+        code = ""
+    esc = tg_html_escape
+    text = (
+        "📬 <b>IMAP</b>\n\n"
+        f"📧 <code>{esc(str(acc.get('email', '')))}</code>\n"
+        f"🔑 <code>{esc(str(acc.get('password', '')))}</code>\n"
+        f"🔐 2FA: <code>{esc(str(acc.get('totp', '')))}</code>\n"
+        + (f"🔢 الرمز الحالي: <code>{code}</code>\n" if code else "")
+        + f"🗝 App Password: <code>{esc(str(acc.get('app_pass', '')))}</code>\n\n"
+        f"💰 مكافأتك: ${get_imap_review_bonus():.2f}\n\n{IMAP_REVIEW_WARNING}")
+    await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb_vertical([
+        ("✅ قبول الحساب", f"imap_ok:{target_uid}:{token}"),
+        ("❌ رفض الحساب", f"imap_no:{target_uid}:{token}"),
+        ("🔙 رجوع", "admin_requests:0"),
+    ]))
+
+
+async def imap_review_list_after(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await admin_requests(update, context)
+
+
+async def imap_review_accept(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    admin_id = query.from_user.id
+    if not is_admin_or_owner(admin_id):
+        await query.answer("🚫", show_alert=True)
+        return
+    _, uid_s, token = query.data.split(":", 2)
+    target_uid = int(uid_s)
+    user_data, match = _imap_find(target_uid, token)
+    if match is None or not _is_imap_review_candidate(match[1]):
+        await query.answer("⚠️ هذا الحساب لم يعد متاحاً للمراجعة.", show_alert=True)
+        await imap_review_list_after(update, context)
+        return
+    index, acc = match
+    actor = query.from_user
+    bonus = get_imap_review_bonus()
+    acc["imap_review"] = {"status": "accepted", "by": admin_id,
+                          "by_name": actor.full_name or "Unknown",
+                          "by_username": actor.username or "",
+                          "at": datetime.now(timezone.utc).isoformat()}
+    pays = bonus > 0 and admin_id != OWNER_ID
+    if pays:
+        # تُحجز المكافأة مع حجز الحساب: تُصرف إذا نجح الفحص الثاني وتُلغى إذا فشل
+        acc["admin_bonus"] = bonus
+        acc["completed_by_admin"] = admin_id
+        acc["admin_bonus_status"] = "pending"
+    user_data["approved_accounts"][index] = acc
+    save_user(target_uid, user_data)
+    if pays:
+        admin_data = get_user(admin_id)
+        admin_data["admin_pending_balance"] = round(
+            float(admin_data.get("admin_pending_balance", 0.0)) + bonus, 2)
+        add_transaction(admin_data, "admin_bonus_pending", bonus,
+                        f"IMAP review bonus for {acc.get('email', '')}", acc.get("email", ""))
+        save_user(admin_id, admin_data)
+    try:
+        from telegram_bot.members import schedule_leave_check
+        rel = parse_iso_datetime(acc.get("release_at"))
+        now_dt = datetime.now(timezone.utc)
+        if rel is None or rel <= now_dt:
+            # انتهت مدة الحجز سابقاً دون قبول: يُسلَّم الآن بعد الفحص الأخير
+            await schedule_leave_check(context, target_uid, str(acc.get("email", "")), now_dt.isoformat())
+    except Exception:
+        logger.exception("Failed to schedule release after IMAP acceptance")
+    await query.edit_message_text(
+        f"✅ تم قبول <code>{tg_html_escape(str(acc.get('email', '')))}</code>"
+        + (f"\n💰 مكافأتك ${bonus:.2f} تُضاف بعد انتهاء مدة الحجز وسلامة الفحص الثاني." if pays else ""),
+        parse_mode=ParseMode.HTML, reply_markup=kb_single("🔙 الطلبات", "admin_requests:0"))
+
+
+async def imap_review_reject_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    admin_id = query.from_user.id
+    if not is_admin_or_owner(admin_id):
+        await query.answer("🚫", show_alert=True)
+        return
+    _, uid_s, token = query.data.split(":", 2)
+    target_uid = int(uid_s)
+    _, match = _imap_find(target_uid, token)
+    if match is None or not _is_imap_review_candidate(match[1]):
+        await query.answer("⚠️ هذا الحساب لم يعد متاحاً للمراجعة.", show_alert=True)
+        await imap_review_list_after(update, context)
+        return
+    email = tg_html_escape(str(match[1].get("email", "")))
+    await query.edit_message_text(
+        f"❌ <b>رفض الحساب</b>\n<code>{email}</code>\n\nاختر سبب الرفض:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_vertical([
+            (t(admin_id, "appr_reason_email"), f"imap_no_r:email:{target_uid}:{token}"),
+            (t(admin_id, "appr_reason_password"), f"imap_no_r:password:{target_uid}:{token}"),
+            (t(admin_id, "appr_reason_totp"), f"imap_no_r:totp:{target_uid}:{token}"),
+            (t(admin_id, "appr_reason_app_pass"), f"imap_no_r:app_pass:{target_uid}:{token}"),
+            (t(admin_id, "appr_reason_other"), f"imap_no_r:other:{target_uid}:{token}"),
+            ("🔙 رجوع", f"imap_rv:{target_uid}:{token}"),
+        ]))
+
+
+async def imap_review_reject_do(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    admin_id = query.from_user.id
+    if not is_admin_or_owner(admin_id):
+        await query.answer("🚫", show_alert=True)
+        return
+    parts = query.data.split(":")
+    reason_type, target_uid, token = parts[1], int(parts[2]), parts[3]
+    _, match = _imap_find(target_uid, token)
+    if match is None or not _is_imap_review_candidate(match[1]):
+        await query.answer("⚠️ هذا الحساب لم يعد متاحاً للمراجعة.", show_alert=True)
+        await imap_review_list_after(update, context)
+        return
+    index, acc = match
+    email = acc.get("email", "")
+    if reason_type == "other":
+        context.user_data["reject_approved_uid"] = target_uid
+        context.user_data["reject_approved_token"] = token
+        context.user_data["reject_approved_back"] = "admin_requests:0"
+        context.user_data["reject_approved_imap_bonus"] = True
+        context.user_data["step"] = "reject_approved_reason_text"
+        await query.edit_message_text(
+            t(admin_id, "appr_write_reason", email=tg_html_escape(str(email))),
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb_single(t(admin_id, "btn_cancel"), f"imap_rv:{target_uid}:{token}"))
+        return
+    await finalize_approved_rejection(update, context, target_uid, index, acc, reason_type,
+                                      back_cb="admin_requests:0", imap_review_bonus=True)
 
 
 # ==================== تطبيق مدة الحجز على الحسابات المحجوزة حالياً ====================

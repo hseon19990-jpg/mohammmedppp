@@ -3034,6 +3034,36 @@ def get_master_balance_config() -> Dict[str, Dict[str, Any]]:
     return result
 
 
+IMAP_REALERT_SECONDS = 3 * 3600      # تكرار تنبيه المشرفين إن لم يُراجَع الحساب بعد انتهاء المدة
+IMAP_PREALERT_SECONDS = 5 * 60       # تنبيه قبل موعد التسليم بخمس دقائق
+
+
+async def notify_admins_imap_review(context, target_uid: int, email: str, mode: str, hours: int = 0):
+    """تنبيه المشرفين (غير المجمّدين) بحساب IMAP يحتاج فحصاً وإكمالاً. mode: soon | overdue."""
+    try:
+        frozen = {str(x) for x in (load_config().get("frozen_admins") or [])}
+    except Exception:
+        frozen = set()
+    if mode == "soon":
+        title = "🔔 <b>حساب IMAP سيُسلَّم للعضو خلال 5 دقائق</b>"
+        note = "⚡ أيها المشرفون، افحصوه الآن وأكملوه (قبول أو رفض)."
+    else:
+        title = f"🔔 <b>انتهت {hours} ساعة على حساب IMAP ولم يُراجَع</b>"
+        note = "⚡ يجب عليكم إكمال هذا الإيميل والتحقق منه، وبعد قبوله يُسلَّم للعضو."
+    markup = kb_single("📂 فتح الحساب وفحصه",
+                       f"imap_rv:{target_uid}:{account_callback_token(email)}")
+    for admin_id in load_admins():
+        if admin_id == OWNER_ID or str(admin_id) in frozen or "all" in frozen:
+            continue
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id,
+                text=f"{title}\n\n📧 <code>{tg_html_escape(email)}</code>\n\n{note}",
+                parse_mode=ParseMode.HTML, reply_markup=markup)
+        except Exception:
+            pass
+
+
 def get_active_master_balance_config() -> Dict[str, Dict[str, Any]]:
     """نفس get_master_balance_config لكن بدون العناصر التي أوقفها المالك."""
     return {k: v for k, v in get_master_balance_config().items()

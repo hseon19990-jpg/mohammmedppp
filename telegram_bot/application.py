@@ -328,6 +328,16 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await confirm_complete_order(update, context)
 
     # ═══ Withdraw methods on/off (owner) ═══
+    elif data.startswith("imap_review:"):
+        await imap_review_list(update, context)
+    elif data.startswith("imap_rv:"):
+        await imap_review_detail(update, context)
+    elif data.startswith("imap_ok:"):
+        await imap_review_accept(update, context)
+    elif data.startswith("imap_no:"):
+        await imap_review_reject_start(update, context)
+    elif data.startswith("imap_no_r:"):
+        await imap_review_reject_do(update, context)
     elif data == "hold_hours_settings":
         await hold_hours_settings(update, context)
     elif data == "hold_hours_edit":
