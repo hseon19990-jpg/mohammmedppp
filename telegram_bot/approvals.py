@@ -4845,33 +4845,51 @@ async def restore_lost_emails_command(update: Update, context: ContextTypes.DEFA
 
 
 async def revive_rejected_new_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/revive_rejected_new — للمالك: يعرض عدد الإيميلات «الجديدة» المرفوضة. /revive_rejected_new go — يعيدها كلها للطلبات."""
+    """/revive_rejected_new — للمالك: تقرير بالمرفوضة الجديدة. /revive_rejected_new go — يعيدها كلها للطلبات."""
     if update.effective_user.id != OWNER_ID:
         return
     go = bool(context.args and context.args[0].lower() in ("go", "نفذ"))
     users = load_json(USERS_DB)
+    total_rej = hidden = 0
     targets = []
     for uid_s, raw in users.items():
         for rec in (raw.get("rejected_requests") or []):
-            if rec.get("account_type") == "new" and is_visible_rejected(rec):
+            total_rej += 1
+            if not is_visible_rejected(rec):
+                hidden += 1
+            elif rec.get("account_type") == "new":
                 targets.append((int(uid_s), account_callback_token(rec.get("email", ""))))
+    report = [f"📊 كل سجلات المرفوضة: {total_rej}",
+              f"🙈 مخفية (فشل IMAP تلقائي أو أُعيد بيعها): {hidden}",
+              f"🆕 الجديدة الظاهرة: {len(targets)}"]
     if not go:
-        await update.message.reply_text(
-            f"🔎 عدد الإيميلات الجديدة المرفوضة: {len(targets)}\n"
-            "لإعادتها كلها إلى قائمة الطلبات للمشرفين أرسل:\n/revive_rejected_new go")
+        await update.message.reply_text("\n".join(report) + "\n\nللإعادة أرسل:\n/revive_rejected_new go")
         return
-    done = dup = 0
+    done = in_pending = active_elsewhere = missing = 0
     for target_uid, token in targets:
         user_data = get_user(target_uid)
+        match = _find_rejected(user_data, token)
+        if match is None:
+            missing += 1
+            continue
+        norm = normalize_email(match[1].get("email", ""))
+        if any(normalize_email(p.get("email", "")) == norm for p in (user_data.get("pending_requests") or [])):
+            in_pending += 1
+            continue
+        if get_active_account_status(match[1].get("email", "")) in ("approved", "pending"):
+            active_elsewhere += 1
+            continue
         res = revive_rejected_request(user_data, token, OWNER_ID)
         if res is None or res == "duplicate":
-            dup += 1
+            missing += 1
             continue
         save_user(target_uid, user_data)
         done += 1
-    await update.message.reply_text(
-        f"✅ أُعيد {done} إيميل جديد إلى قائمة الطلبات.\n⏭ تُخطّي {dup} (موجود مسبقاً أو غير متاح).")
-
+    report += ["", f"✅ أُعيد إلى الطلبات: {done}",
+               f"⏭ موجود أصلاً في طلبات العضو: {in_pending}",
+               f"⏭ الإيميل مقبول أو قيد الانتظار عند عضو آخر: {active_elsewhere}",
+               f"⏭ غير متاح: {missing}"]
+    await update.message.reply_text("\n".join(report))
 
 
 __all__ = [name for name in globals() if not name.startswith("__")]
