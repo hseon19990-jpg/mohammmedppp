@@ -639,6 +639,21 @@ async def admin_verify_and_store(update: Update, context: ContextTypes.DEFAULT_T
     verify_result = await verify_account_credentials(
         email=email, password=password, app_pass=app_pass, totp_secret=totp)
 
+    # أعد قراءة الطلب بعد الانتظار: قد يكون عضو/مشرف آخر عدّل القائمة أثناء فحص IMAP
+    user_data = get_user(target_uid)
+    pending = user_data.get("pending_requests", [])
+    _fresh = find_pending_request(user_data, account_callback_token(email))
+    if _fresh is None:
+        try:
+            await progress_msg.delete()
+        except Exception:
+            pass
+        await reply_target.reply_text(
+            "⚠️ هذا الإيميل لم يعد في قائمة الطلبات (عالجه مشرف آخر أثناء التحقق). لم يتغيّر شيء.",
+            reply_markup=kb_single(t(admin_id, "appr_btn_requests"), "admin_requests:0"))
+        return
+    index, request = _fresh
+
     if not verify_result["imap_ok"]:
         try:
             await progress_msg.delete()
@@ -1037,6 +1052,14 @@ async def auto_verify_account(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     result = await verify_account_credentials(email=email, password=password,
                                               app_pass=app_pass, totp_secret=totp_secret)
+
+    user_data = get_user(target_uid)
+    _fresh = find_pending_request(user_data, account_callback_token(email))
+    if _fresh is None:
+        await query.edit_message_text(t(uid, "appr_not_found"),
+                                      reply_markup=kb_single(t(uid, "appr_btn_pending"), "view_pending:0"))
+        return
+    index, request = _fresh
 
     request["verification"] = {
         "level": result["level"], "badge": result["badge"], "message": result["message"],
@@ -4521,6 +4544,12 @@ async def _recovery_check_core(target_uid: int, token: str, admin_id: Optional[i
                 f"{_recovery_creds_block(request)}\n\n"
                 f"📮 بريد الاسترداد المُدخل:\n<code>{tg_html_escape(rec['email'])}</code>",
                 _recovery_kb(target_uid, token, retry))
+    user_data = get_user(target_uid)
+    _fresh = find_pending_request(user_data, token)
+    if _fresh is None:
+        return ("⚠️ الإيميل لم يعد في قائمة الطلبات (عالجه مشرف آخر أثناء الفحص).",
+                kb_single("🔙 الطلبات", "admin_requests:0"))
+    index, request = _fresh
     pending = user_data.get("pending_requests", [])
     mark_recovery_used(rec["email"], request.get("email", ""))
     pending[index]["recovery_verified"] = True
@@ -4704,6 +4733,145 @@ async def recovery_check_command(update: Update, context: ContextTypes.DEFAULT_T
     await update.message.reply_text(
         f"📮 شرط بريد الاسترداد مطبَّق على: {shown}\n"
         "التحديد من: الإدارية ← شرط بريد الاسترداد. ولإلغائه عن الجميع: /recovery_check off")
+
+
+# ==================== RESTORE LOST EMAILS ====================
+def _collect_lost_emails() -> Dict[str, dict]:
+    """يقارن النسخ الاحتياطية + سجل الاختفاء بالوضع الحالي ويرجع الإيميلات (قيد الانتظار/مقبولة)
+    التي لم تعد موجودة في أي قائمة عند أي عضو."""
+    current = load_json(USERS_DB)
+    present = set()
+    for u in current.values():
+        present.update(_email_keys(u).keys())
+    sources = sorted(BACKUP_DIR.glob("users_*.json"), key=lambda p: p.name)
+    bak = USERS_DB.with_name(USERS_DB.name + ".bak")
+    if bak.exists():
+        sources.append(bak)
+    lost: Dict[str, dict] = {}
+
+    def consider(uid, list_name, rec, source):
+        k = _rec_key(rec)
+        if not k or k in present or list_name not in ("pending_requests", "approved_accounts"):
+            return
+        if list_name == "approved_accounts" and rec.get("rejected_at_24h"):
+            return
+        if str(uid) not in current:
+            return
+        lost[k] = {"uid": str(uid), "list": list_name, "record": rec, "source": source}
+
+    for src in sources:                       # الأقدم أولاً: الأحدث يغلب
+        try:
+            data = json.loads(src.read_text(encoding="utf-8"))
+        except Exception:
+            logger.exception("restore: cannot read %s", src)
+            continue
+        if not isinstance(data, dict):
+            continue
+        for uid, u in data.items():
+            if not isinstance(u, dict):
+                continue
+            for list_name in ("pending_requests", "approved_accounts"):
+                for rec in (u.get(list_name) or []):
+                    consider(uid, list_name, rec, src.name)
+    if VANISHED_JOURNAL.exists():
+        try:
+            for line in VANISHED_JOURNAL.read_text(encoding="utf-8").splitlines():
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                consider(row.get("user_id"), row.get("list"), row.get("record") or {}, "vanished_emails.jsonl")
+        except OSError:
+            pass
+    return lost
+
+
+async def restore_lost_emails_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/restore_lost_emails — للمالك: يعرض الإيميلات المفقودة. /restore_lost_emails go — يعيدها لأصحابها."""
+    from telegram_bot.members import schedule_leave_check
+    uid = update.effective_user.id
+    if uid != OWNER_ID:
+        return
+    go = bool(context.args and context.args[0].lower() in ("go", "نفذ"))
+    lost = _collect_lost_emails()
+    if not lost:
+        await update.message.reply_text("✅ لم أجد إيميلات مفقودة: كل ما في النسخ الاحتياطية (آخر 7 أيام) موجود حالياً.")
+        return
+    if not go:
+        lines = [f"🔎 وجدت {len(lost)} إيميل مفقود في النسخ الاحتياطية:\n"]
+        for k, item in list(lost.items())[:60]:
+            kind = "⏳ قيد الانتظار" if item["list"] == "pending_requests" else "✅ مقبول"
+            lines.append(f"• {item['record'].get('email', k)} — عضو {item['uid']} — {kind} (من {item['source']})")
+        if len(lost) > 60:
+            lines.append(f"... و{len(lost) - 60} آخرين")
+        lines.append("\nلإعادتها كلها لأصحابها أرسل:\n/restore_lost_emails go\n"
+                     "ملاحظة: إيميل حذفه العضو بنفسه من طلباته قد يظهر هنا أيضاً.")
+        text = "\n".join(lines)
+        for i in range(0, len(text), 3800):
+            await update.message.reply_text(text[i:i + 3800])
+        return
+    restored_p = restored_a = 0
+    for k, item in lost.items():
+        target_uid = int(item["uid"])
+        user_data = get_user(target_uid)
+        if k in _email_keys(user_data):
+            continue
+        rec = decrypt_record(dict(item["record"]))
+        amount = cents_to_money(money_to_cents(rec.get("amount", 0.0)))
+        if item["list"] == "pending_requests":
+            _reset_recovery_state(rec)
+            rec.pop("rejected_by_admins", None)
+            user_data.setdefault("pending_requests", []).append(rec)
+            user_data["pending_balance"] = clamp_money(float(user_data.get("pending_balance", 0.0)) + amount)
+            add_transaction(user_data, "restore", amount, "restored lost pending email", rec.get("email", ""))
+            save_user(target_uid, user_data)
+            restored_p += 1
+        else:
+            user_data.setdefault("approved_accounts", []).append(rec)
+            if not rec.get("leave_confirmed"):
+                user_data["hold_balance"] = clamp_money(float(user_data.get("hold_balance", 0.0)) + amount)
+            add_transaction(user_data, "restore", amount, "restored lost approved email", rec.get("email", ""))
+            save_user(target_uid, user_data)
+            restored_a += 1
+            if not rec.get("leave_confirmed") and rec.get("release_at"):
+                try:
+                    await schedule_leave_check(context, target_uid, rec.get("email", ""), rec["release_at"])
+                except Exception:
+                    logger.exception("restore: schedule_leave_check failed")
+    await update.message.reply_text(
+        f"✅ تمت الاستعادة:\n⏳ طلبات قيد الانتظار: {restored_p}\n✅ حسابات مقبولة: {restored_a}\n\n"
+        "الطلبات المستعادة تظهر الآن للمشرفين في قائمة الطلبات، ورصيد المعلّق/المحجوز عاد لأصحابها.")
+
+
+
+async def revive_rejected_new_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/revive_rejected_new — للمالك: يعرض عدد الإيميلات «الجديدة» المرفوضة. /revive_rejected_new go — يعيدها كلها للطلبات."""
+    if update.effective_user.id != OWNER_ID:
+        return
+    go = bool(context.args and context.args[0].lower() in ("go", "نفذ"))
+    users = load_json(USERS_DB)
+    targets = []
+    for uid_s, raw in users.items():
+        for rec in (raw.get("rejected_requests") or []):
+            if rec.get("account_type") == "new" and is_visible_rejected(rec):
+                targets.append((int(uid_s), account_callback_token(rec.get("email", ""))))
+    if not go:
+        await update.message.reply_text(
+            f"🔎 عدد الإيميلات الجديدة المرفوضة: {len(targets)}\n"
+            "لإعادتها كلها إلى قائمة الطلبات للمشرفين أرسل:\n/revive_rejected_new go")
+        return
+    done = dup = 0
+    for target_uid, token in targets:
+        user_data = get_user(target_uid)
+        res = revive_rejected_request(user_data, token, OWNER_ID)
+        if res is None or res == "duplicate":
+            dup += 1
+            continue
+        save_user(target_uid, user_data)
+        done += 1
+    await update.message.reply_text(
+        f"✅ أُعيد {done} إيميل جديد إلى قائمة الطلبات.\n⏭ تُخطّي {dup} (موجود مسبقاً أو غير متاح).")
+
 
 
 __all__ = [name for name in globals() if not name.startswith("__")]

@@ -1108,10 +1108,14 @@ DEFAULT_USER_FIELDS = {
 }
 
 
-def get_user(user_id: int) -> dict:
-    users = load_json_readonly(USERS_DB)
-    # نسخة عميقة لهذا المستخدم فقط (رخيصة) حتى لا يتلوّث الكاش عند التعديل
-    raw = copy.deepcopy(users.get(str(user_id), {}))
+class _TrackedUser(dict):
+    """نسخة المستخدم التي يعدّلها المعالج. تتذكر الحالة التي قُرئت منها (_base) لنكشف
+    أي تغيير حدث على الملف أثناء انتظار المعالج (فحص IMAP مثلاً) وندمجه بدل أن نمحوه."""
+    __slots__ = ("_base",)
+
+
+def _build_user(raw_user: dict) -> dict:
+    raw = copy.deepcopy(raw_user or {})
     merged = {**copy.deepcopy(DEFAULT_USER_FIELDS), **raw}
     # حقول لا يمكن أن تكون سالبة
     merged["balance"] = clamp_money(merged.get("balance"))
@@ -1134,6 +1138,129 @@ def get_user(user_id: int) -> dict:
     return decrypt_user_data(merged)
 
 
+def get_user(user_id: int) -> dict:
+    users = load_json_readonly(USERS_DB)
+    # المرجع الأصلي من الكاش (لا يُعدَّل أبداً) نحتفظ به كأساس لكشف التعارض عند الحفظ
+    stored_ref = users.get(str(user_id))
+    result = _TrackedUser(_build_user(stored_ref or {}))
+    result._base = stored_ref
+    return result
+
+
+_MERGE_NUM_FIELDS = ("balance", "pending_balance", "hold_balance", "total_credited_balance",
+                     "spent_balance", "referral_earnings", "admin_pending_balance",
+                     "admin_received_balance", "total_approved_emails")
+_MERGE_LIST_FIELDS = ("pending_requests", "approved_accounts", "rejected_requests")
+_MERGE_APPEND_FIELDS = ("transactions", "balance_log")
+VANISHED_JOURNAL = DATA_DIR / "vanished_emails.jsonl"
+
+
+def _canon(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _rec_key(rec: Any) -> str:
+    return normalize_email(rec.get("email", "")) if isinstance(rec, dict) else ""
+
+
+def _merge_user_conflict(fresh: dict, mine: dict, base: dict) -> dict:
+    """دمج ثلاثي: fresh = ما هو محفوظ الآن، mine = ما يريد المعالج حفظه، base = ما قرأه المعالج أولاً.
+    ما غيّره المعالج يُطبَّق، وما غيّره غيره أثناء انتظاره يُحفظ (لا يضيع إيميل ولا رصيد)."""
+    out = dict(mine)
+    # 1) الأرصدة والعدادات: نطبّق فرق المعالج على القيمة الحالية
+    for f in _MERGE_NUM_FIELDS:
+        if f not in mine and f not in fresh:
+            continue
+        try:
+            b = float(base.get(f) or 0)
+            m = float(mine.get(f) or 0)
+            fr = float(fresh.get(f) or 0)
+        except (TypeError, ValueError):
+            continue
+        if m == b:
+            res = fr
+        elif fr == b:
+            res = m
+        else:
+            res = fr + (m - b)
+        ints = all(isinstance(x, int) and not isinstance(x, bool)
+                   for x in (base.get(f, 0), mine.get(f, 0), fresh.get(f, 0)))
+        out[f] = int(round(res)) if ints else round(res, 6)
+    # 2) القوائم المفتاحها الإيميل
+    base_keys, fresh_maps = {}, {}
+    for L in _MERGE_LIST_FIELDS:
+        base_keys[L] = {_rec_key(r): _canon(r) for r in (base.get(L) or []) if _rec_key(r)}
+        fresh_maps[L] = {_rec_key(r): r for r in (fresh.get(L) or []) if _rec_key(r)}
+    for L in _MERGE_LIST_FIELDS:
+        kept = []
+        for rec in (mine.get(L) or []):
+            k = _rec_key(rec)
+            if k and k in base_keys[L] and _canon(rec) == base_keys[L][k]:
+                if k not in fresh_maps[L]:
+                    continue                      # غيره أزاله/نقله (قَبِله مشرف مثلاً) والمعالج لم يلمسه
+                if _canon(fresh_maps[L][k]) != base_keys[L][k]:
+                    kept.append(fresh_maps[L][k])  # غيره عدّله والمعالج لم يلمسه
+                    continue
+            kept.append(rec)
+        out[L] = kept
+    present = {_rec_key(r) for L in _MERGE_LIST_FIELDS for r in out[L] if _rec_key(r)}
+    for L in _MERGE_LIST_FIELDS:
+        for k, rec in fresh_maps[L].items():
+            if k not in base_keys[L] and k not in present:
+                out[L].append(rec)                 # إيميل أُضيف أثناء الانتظار (طلب جديد من العضو مثلاً)
+                present.add(k)
+    # 3) سجلات تُضاف فقط
+    for f in _MERGE_APPEND_FIELDS:
+        fl, ml, bl = fresh.get(f), mine.get(f), base.get(f)
+        if isinstance(fl, list) and isinstance(ml, list):
+            seen = {_canon(x) for x in (bl or [])}
+            out[f] = list(fl) + [x for x in ml if _canon(x) not in seen]
+    # 4) بقية الحقول: ما غيّره غيرنا ولم نلمسه نأخذه
+    for f, mv in mine.items():
+        if f in _MERGE_NUM_FIELDS or f in _MERGE_LIST_FIELDS or f in _MERGE_APPEND_FIELDS:
+            continue
+        if f == "created_at":
+            if fresh.get("created_at"):
+                out[f] = fresh["created_at"]
+            continue
+        if f in fresh and _canon(mv) == _canon(base.get(f)) and _canon(fresh[f]) != _canon(base.get(f)):
+            out[f] = fresh[f]
+    for f, fv in fresh.items():
+        if f not in mine and f not in base:
+            out[f] = fv
+    return out
+
+
+def _email_keys(user_raw: Optional[dict]) -> Dict[str, Tuple[str, dict]]:
+    keys: Dict[str, Tuple[str, dict]] = {}
+    if not isinstance(user_raw, dict):
+        return keys
+    for L in _MERGE_LIST_FIELDS:
+        for rec in (user_raw.get(L) or []):
+            k = _rec_key(rec)
+            if k and k not in keys:
+                keys[k] = (L, rec)
+    return keys
+
+
+def _journal_vanished(user_id: int, before: Optional[dict], after: dict):
+    """أي إيميل اختفى بالكامل من حساب عضو عند الحفظ يُسجَّل (بسجله الكامل) لنستطيع استرجاعه."""
+    try:
+        old_keys, new_keys = _email_keys(before), _email_keys(after)
+        gone = [k for k in old_keys if k not in new_keys]
+        if not gone:
+            return
+        with VANISHED_JOURNAL.open("a", encoding="utf-8") as fh:
+            for k in gone:
+                L, rec = old_keys[k]
+                fh.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "user_id": int(user_id),
+                                     "list": L, "email": rec.get("email", ""), "record": rec},
+                                    ensure_ascii=False) + "\n")
+        logger.warning("save_user: %s email(s) vanished from user %s (journaled)", len(gone), user_id)
+    except Exception:
+        logger.exception("vanished-email journal failed")
+
+
 def save_user(user_id: int, user_data: dict):
     users = load_json(USERS_DB)
     for field_name in ("balance", "pending_balance", "hold_balance",
@@ -1149,8 +1276,30 @@ def save_user(user_id: int, user_data: dict):
                 user_data[field_name] = 0.0
     if isinstance(user_data.get("transactions"), list) and len(user_data["transactions"]) > 200:
         user_data["transactions"] = user_data["transactions"][-200:]
-    users[str(user_id)] = encrypt_user_data(user_data)
+    stored = users.get(str(user_id))
+    base = getattr(user_data, "_base", None)
+    # ⚠️ تعارض: تغيّر ملف هذا العضو بعد أن قرأه المعالج (انتظر فحص IMAP أو غيره) → ندمج ولا نمحو
+    if base is not None and stored is not None and stored != base:
+        try:
+            merged = _merge_user_conflict(_build_user(stored), dict(user_data), _build_user(base))
+            logger.warning("save_user: concurrent change detected for user %s - merged instead of overwriting", user_id)
+            user_data.clear()
+            user_data.update(merged)
+            for field_name in ("balance", "pending_balance", "hold_balance",
+                               "total_credited_balance", "spent_balance", "referral_earnings"):
+                if field_name in user_data:
+                    user_data[field_name] = clamp_money(user_data[field_name])
+        except Exception:
+            logger.exception("save_user: merge failed for user %s - falling back to plain save", user_id)
+    final = encrypt_user_data(user_data)
+    _journal_vanished(user_id, stored, final)
+    users[str(user_id)] = final
     save_json(USERS_DB, users)
+    if isinstance(user_data, _TrackedUser):
+        try:
+            user_data._base = json.loads(json.dumps(final, ensure_ascii=False))
+        except Exception:
+            user_data._base = None
     _LANG_CACHE.pop(user_id, None)
 
 
@@ -2086,7 +2235,7 @@ def find_pending_request(user_data: dict, token: str) -> Optional[Tuple[int, dic
     for index, request in enumerate(pending):
         if account_callback_token(request.get("email", "")) == token:
             return index, request
-    if token.isdigit():
+    if token.isdigit() and len(token) <= 4:   # توكن الهاش 12 خانة؛ لا نحوّل هاشاً كله أرقام إلى رقم طلب
         index = int(token)
         if 0 <= index < len(pending):
             return index, pending[index]
@@ -2100,7 +2249,7 @@ def find_approved_account(user_data: dict, token: str) -> Optional[Tuple[int, di
     for index, account in enumerate(accounts):
         if account_callback_token(account.get("email", "")) == token:
             return index, account
-    if token.isdigit():
+    if token.isdigit() and len(token) <= 4:
         index = int(token)
         if 0 <= index < len(accounts):
             return index, accounts[index]

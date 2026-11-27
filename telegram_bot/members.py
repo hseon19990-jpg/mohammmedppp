@@ -819,6 +819,9 @@ async def add_account_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode=ParseMode.HTML,
                 reply_markup=kb_single(t(uid, "btn_cancel"), "cancel"))
             return
+        user_data = get_user(uid)   # إعادة قراءة بعد انتظار فحص IMAP
+        pending = [r for r in user_data.get("pending_requests", [])
+                   if normalize_email(r.get("email", "")) != normalize_email(session.email)]
         user = update.effective_user
         approval_time = datetime.now(timezone.utc)
         price = prices["tier_3"]
@@ -1774,6 +1777,16 @@ async def check_leave_status(context: ContextTypes.DEFAULT_TYPE):
         recheck = await verify_account_credentials(
             email=account.get("email", ""), password=account.get("password", ""),
             app_pass=account.get("app_pass", ""), totp_secret=account.get("totp", ""))
+    # أعد قراءة العضو بعد فحص IMAP الطويل حتى لا نمحو تغييرات حدثت أثناء الانتظار
+    user_data = get_user(user_id)
+    accounts = user_data.get("approved_accounts", [])
+    account_idx, account = None, None
+    for i, acc in enumerate(accounts):
+        if normalize_email(acc.get("email", "")) == normalize_email(email):
+            account_idx, account = i, acc
+            break
+    if account is None or account.get("leave_confirmed", False):
+        return
     if not recheck["imap_ok"]:
         user_data["hold_balance"] = clamp_money(float(user_data.get("hold_balance", 0.0)) - price)
         accounts.pop(account_idx)
