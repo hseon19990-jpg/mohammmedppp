@@ -3219,4 +3219,15 @@ def get_active_master_balance_config() -> Dict[str, Dict[str, Any]]:
             if not is_withdraw_method_disabled("master", k)}
 
 
+def set_query_data(query, value: str) -> None:
+    """يغيّر callback_data لكائن CallbackQuery.
+    في python-telegram-bot 20.x الكائنات غير قابلة للتعديل (query.data = ... يرمي AttributeError)،
+    وكان هذا يوقف المعالج بعد أن ينقل الإيميل من المرفوضة إلى الطلبات، فيظهر للمشرف عند الضغط
+    مرة ثانية «الطلب غير موجود أو تمت معالجته»."""
+    try:
+        query.data = value
+    except AttributeError:
+        object.__setattr__(query, "data", value)
+
+
 __all__ = [name for name in globals() if not name.startswith("__")]

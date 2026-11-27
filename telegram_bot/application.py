@@ -359,7 +359,7 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ═══ NEW: Recompletion of rejected email ═══
     elif data.startswith("owner_recomplete:"):
-        query.data = "rej_requeue:" + data.split(":", 1)[1]
+        set_query_data(query, "rej_requeue:" + data.split(":", 1)[1])
         await rej_requeue(update, context)
 
     elif data.startswith("old_continue:"):

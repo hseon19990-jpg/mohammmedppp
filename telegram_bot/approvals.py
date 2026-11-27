@@ -3466,16 +3466,39 @@ async def rej_complete(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     parts = query.data.split(":")
     target_uid, token = int(parts[1]), parts[2]
-    res = await _rej_revive_or_report(update, context, target_uid, token, actor_id)
+    # الإيميل قد يكون أُعيد للطلبات سابقاً (ضغطة سابقة أو إعادة من المالك) وزر المرفوضة القديم ما زال ظاهراً:
+    # نكمل عليه من الطلبات بدل أن نقول «تمت معالجته».
+    user_now = get_user(target_uid)
+    if _find_rejected(user_now, token) is None:
+        already = find_pending_request(user_now, token)
+        if already is None or (len(token) <= 4 and token.isdigit()):
+            res = None
+        else:
+            res = already
+    else:
+        res = await _rej_revive_or_report(update, context, target_uid, token, actor_id)
+        if res is None:
+            return
+        record_admin_activity(actor_id, "recomplete")
     if res is None:
+        await query.edit_message_text(
+            t(actor_id, "appr_not_found"),
+            reply_markup=kb_single(t(actor_id, "appr_btn_rejected"), _rej_list_cb(actor_id)))
         return
-    record_admin_activity(actor_id, "recomplete")
     token = account_callback_token(res[1].get("email", ""))
+    if actor_id != OWNER_ID and admin_already_rejected(res[1], actor_id):
+        # هذا المشرف نفسه رفضه سابقاً داخل الطلبات: نصفّر رفضه ليتمكن من الإكمال
+        ud = get_user(target_uid)
+        m = find_pending_request(ud, token)
+        if m is not None:
+            m[1]["rejected_by_admins"] = [r for r in (m[1].get("rejected_by_admins") or [])
+                                          if int(r.get("admin_id", 0)) != actor_id]
+            save_user(target_uid, ud)
     if actor_id == OWNER_ID:
-        query.data = f"complete_request_owner:{target_uid}:{token}"
+        set_query_data(query, f"complete_request_owner:{target_uid}:{token}")
         await complete_request_owner(update, context)
     else:
-        query.data = f"admin_complete_start:{target_uid}:{token}"
+        set_query_data(query, f"admin_complete_start:{target_uid}:{token}")
         await admin_complete_start(update, context)
 
 
@@ -3585,7 +3608,7 @@ async def rej_requeue(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML)
     except Exception:
         pass
-    query.data = f"pending_detail:{target_uid}:{account_callback_token(email)}"
+    set_query_data(query, f"pending_detail:{target_uid}:{account_callback_token(email)}")
     await pending_detail(update, context)
 
 
@@ -3998,7 +4021,7 @@ async def recovery_perm_toggle(update: Update, context: ContextTypes.DEFAULT_TYP
     cfg[str(admin_id)] = perms
     config["recovery_perms"] = cfg
     save_config(config)
-    query.data = f"recovery_perm_menu:{admin_id}"
+    set_query_data(query, f"recovery_perm_menu:{admin_id}")
     await recovery_perm_menu(update, context)
 
 

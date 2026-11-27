@@ -2204,11 +2204,11 @@ async def owner_recomplete_rejected(update: Update, context: ContextTypes.DEFAUL
     token = account_callback_token(new_request.get("email", ""))
     try:
         if actor_id == OWNER_ID:
-            query.data = f"pending_detail:{target_uid}:{token}"
+            set_query_data(query, f"pending_detail:{target_uid}:{token}")
             from telegram_bot.approvals import pending_detail
             await pending_detail(update, context)
         else:
-            query.data = f"admin_request_detail:{target_uid}:{token}"
+            set_query_data(query, f"admin_request_detail:{target_uid}:{token}")
             from telegram_bot.approvals import admin_request_detail
             await admin_request_detail(update, context)
     except Exception:
