@@ -330,6 +330,85 @@ async def admin_show_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]))
 
 
+ADMIN_CODE_RESEND_SECONDS = 30
+
+
+def _admin_send_code_button(target_uid: int, token: str, resend: bool = False) -> tuple:
+    """زر «إرسال كود» للمشرف: لا يُعرض الكود إلا عند الضغط عليه."""
+    label = "🔄 إعادة إرسال الكود" if resend else "📨 إرسال كود"
+    return (label, f"admin_send_code:{target_uid}:{token}")
+
+
+async def admin_send_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """يرسل للمشرف كود الـ 6 أرقام الحالي عند الضغط على «إرسال كود».
+    إعادة الإرسال مسموحة بعد 30 ثانية من آخر إرسال؛ يُرسل الكود الحالي (جديد إن انتهى القديم، أو نفسه إن لم تنتهِ صلاحيته)."""
+    query = update.callback_query
+    uid = query.from_user.id
+    if not is_admin(uid):
+        await query.answer("🚫", show_alert=True)
+        return
+    parts = query.data.split(":")
+    try:
+        target_uid = int(parts[1])
+        token = parts[2]
+    except (ValueError, IndexError):
+        await query.answer(t(uid, "msg_error"), show_alert=True)
+        return
+
+    user_data = get_user(target_uid)
+    match = find_pending_request(user_data, token)
+    if match is None:
+        await query.answer(t(uid, "appr_not_found"), show_alert=True)
+        return
+    index, request = match
+    if recovery_check_applies(uid) and not request.get("recovery_verified"):
+        await admin_recovery_step(update, context, target_uid, token)
+        return
+    totp_secret = request.get("totp", "")
+    if not totp_secret:
+        await query.answer(t(uid, "appr_no_totp"), show_alert=True)
+        return
+
+    # مهلة 30 ثانية بين كل إرسالين لنفس الطلب
+    sent_map = context.user_data.setdefault("admin_code_sent", {})
+    key = f"{target_uid}:{token}"
+    last = sent_map.get(key, {})
+    elapsed = time.time() - float(last.get("at", 0) or 0)
+    if last and elapsed < ADMIN_CODE_RESEND_SECONDS:
+        wait = int(ADMIN_CODE_RESEND_SECONDS - elapsed) + 1
+        await query.answer(f"⏳ يمكنك إعادة الإرسال بعد {wait} ثانية.", show_alert=True)
+        return
+
+    ok, code, err, seconds = generate_totp_code_info(totp_secret)
+    if not ok:
+        await query.answer(t(uid, "msg_error"), show_alert=True)
+        return
+
+    same = bool(last) and last.get("code") == code
+    note = "نفس الكود السابق (لم تنتهِ صلاحيته)" if same else "كود جديد" if last else "كود المصادقة"
+    text = (f"🔢 *الكود:* `{code}`\n"
+            f"📧 `{request.get('email', '')}`\n\n"
+            f"⏰ صالح لمدة *{seconds}* ثانية — {note}\n"
+            f"_يمكنك إعادة الإرسال بعد {ADMIN_CODE_RESEND_SECONDS} ثانية._")
+    await query.answer("📨")
+    try:
+        new_msg = await context.bot.send_message(
+            chat_id=uid, text=text, parse_mode=ParseMode.MARKDOWN,
+            reply_markup=kb_vertical([_admin_send_code_button(target_uid, token, resend=True)]))
+    except Exception:
+        logger.exception("Failed to send TOTP code to admin")
+        await query.answer(t(uid, "msg_error"), show_alert=True)
+        return
+    # حذف رسالة الكود السابقة (إن وُجدت) كي لا تتراكم الأكواد
+    old_id = last.get("msg_id")
+    if old_id:
+        try:
+            await context.bot.delete_message(chat_id=uid, message_id=old_id)
+        except Exception:
+            pass
+    sent_map[key] = {"at": time.time(), "code": code, "msg_id": new_msg.message_id}
+
+
 def _reset_recovery_state(request: dict) -> None:
     """يمسح أي حالة استرداد سابقة (تحقق/تخطي/بريد) ليُعاد الأمر من الصفر كأنه لم يُضف شيء."""
     old = request.pop("recovery", None) or {}
@@ -382,8 +461,10 @@ async def admin_complete_start(update: Update, context: ContextTypes.DEFAULT_TYP
             reply_markup=kb_vertical(rows))
         return
 
-    def _with_finish(cancel_cb: str):
+    def _with_finish(cancel_cb: str, with_code: bool = False):
         rows = []
+        if with_code and request.get("has_totp") and request.get("totp"):
+            rows.append(_admin_send_code_button(target_uid, _tok))
         if (recovery_can_finish(uid) and request.get("recovery_verified")
                 and (request.get("recovery") or {}).get("email")):
             rows.append(_finish_button(target_uid, _tok))
@@ -402,7 +483,7 @@ async def admin_complete_start(update: Update, context: ContextTypes.DEFAULT_TYP
         await query.edit_message_text(
             t(uid, "appr_waiting_app_step", email=request.get('email', '')),
             parse_mode=ParseMode.MARKDOWN,
-            reply_markup=_with_finish(f"admin_request_detail:{target_uid}:{_tok}"))
+            reply_markup=_with_finish(f"admin_request_detail:{target_uid}:{_tok}", with_code=True))
         return
     await query.edit_message_text(t(uid, "appr_already_complete"),
                                   reply_markup=kb_single(t(uid, "appr_btn_requests"), "admin_requests:0"))
@@ -478,11 +559,15 @@ async def handle_admin_totp_input(update: Update, context: ContextTypes.DEFAULT_
             await update.message.delete()
         except Exception:
             pass
+        _tok = account_callback_token(pending[index].get('email', ''))
         await update.message.reply_text(
-            t(uid, "appr_totp_saved_wait_app"),
+            t(uid, "appr_totp_saved_wait_app") +
+            "\n\n📨 اضغط «إرسال كود» للحصول على كود الـ 6 أرقام، ثم أرسل كلمة مرور التطبيق.",
             parse_mode=ParseMode.MARKDOWN,
-            reply_markup=kb_single(t(uid, "btn_cancel"),
-                                   f"admin_request_detail:{target_uid}:{account_callback_token(pending[index].get('email', ''))}"))
+            reply_markup=kb_vertical([
+                _admin_send_code_button(target_uid, _tok),
+                (t(uid, "btn_cancel"), f"admin_request_detail:{target_uid}:{_tok}"),
+            ]))
     else:
         await prompt_admin_acceptance_choice(update, context, target_uid, index)
 

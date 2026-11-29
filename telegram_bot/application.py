@@ -533,6 +533,8 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await admin_completion_cancel(update, context)
     elif data.startswith("admin_show_code:"):
         await admin_show_code(update, context)
+    elif data.startswith("admin_send_code:"):
+        await admin_send_code(update, context)
     elif data == "balance_trace":
         await balance_trace_start(update, context)
     elif data.startswith("balance_trace_for:"):
