@@ -251,9 +251,22 @@ async def admin_request_detail(update: Update, context: ContextTypes.DEFAULT_TYP
         for rj in rejected_by_admins:
             msg += f"  • <code>{rj.get('admin_id')}</code> — {tg_html_escape(rj.get('admin_name', 'Unknown'))} ({REJECT_REASON_LABELS.get(rj.get('reason', ''), rj.get('reason', ''))})\n"
 
+    # ملاحظات التعديل (يراها المالك فقط)
+    if uid == OWNER_ID:
+        if request.get("totp_edited_by"):
+            msg += f"\n✏️ <b>رمز المصادقة مُعدَّل</b> بواسطة <code>{request.get('totp_edited_by')}</code>"
+        if request.get("amount_edited_by"):
+            msg += (f"\n💲 <b>السعر مُعدَّل</b> بواسطة <code>{request.get('amount_edited_by')}</code>"
+                    f" (كان ${float(request.get('amount_before_edit', 0.0)):.2f})")
+
     buttons = []
     if has_totp and request.get("totp"):
         buttons.append((t(uid, "appr_show_code"), f"admin_show_code:{target_uid}:{account_callback_token(email)}"))
+
+    # صلاحية خاصة يمنحها المالك: تعديل رمز المصادقة وسعر العضو
+    if can_edit_totp(uid):
+        buttons.append(("✏️ تغيير رمز المصادقة", f"admin_edit_totp:{target_uid}:{account_callback_token(email)}"))
+        buttons.append(("💲 تغيير سعر العضو", f"admin_edit_price:{target_uid}:{account_callback_token(email)}"))
 
     # يمكن للأدمن إكمال الإيميل (قديم أو جديد) إذا كان ناقصاً
     if not has_totp:
@@ -4998,6 +5011,327 @@ async def revive_rejected_new_command(update: Update, context: ContextTypes.DEFA
                f"⏭ الإيميل مقبول أو قيد الانتظار عند عضو آخر: {active_elsewhere}",
                f"⏭ غير متاح: {missing}"]
     await update.message.reply_text("\n".join(report))
+
+
+# ==================== EDIT TOTP KEY & MEMBER PRICE (صلاحية يمنحها المالك) ====================
+# بعض الأعضاء يرسلون مفتاح مصادقة (2FA) خاطئاً أو غير موجود أصلاً. المالك يحدد أدمن موثوقين
+# يستطيعون استبدال المفتاح وتعديل السعر الذي يُمنح للعضو؛ بقية الأدمن لا يرون هذه الأزرار.
+_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩٫،", "0123456789..")
+
+
+def totp_edit_admins() -> set:
+    raw = load_config().get("totp_edit_admins", [])
+    out = set()
+    for x in raw if isinstance(raw, list) else []:
+        try:
+            out.add(int(x))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def can_edit_totp(admin_id: int) -> bool:
+    """المالك دائماً مسموح له؛ الأدمن فقط إذا منحه المالك الصلاحية (وما زال أدمن)."""
+    if admin_id == OWNER_ID:
+        return True
+    return is_admin(admin_id) and int(admin_id) in totp_edit_admins()
+
+
+def _clear_admin_edit_state(context) -> None:
+    for k in ("admin_completing_uid", "admin_completing_index",
+              "admin_completing_token", "admin_approval_step"):
+        context.user_data.pop(k, None)
+
+
+def _mask_secret(secret: str) -> str:
+    secret = str(secret or "")
+    return ("•" * max(0, len(secret) - 4) + secret[-4:]) if secret else "—"
+
+
+async def _edit_target_request(update, context):
+    """يقرأ الطلب المستهدف من حالة الأدمن. يرجع (target_uid, user_data, index, request) أو None."""
+    target_uid = context.user_data.get("admin_completing_uid")
+    token = context.user_data.get("admin_completing_token")
+    if target_uid is None or not token:
+        await update.message.reply_text(t(update.effective_user.id, "msg_error"))
+        return None
+    user_data = get_user(target_uid)
+    match = find_pending_request(user_data, token)
+    if match is None:
+        await update.message.reply_text(t(update.effective_user.id, "appr_not_found"),
+                                        reply_markup=kb_single(t(update.effective_user.id, "appr_btn_requests"),
+                                                               "admin_requests:0"))
+        return None
+    index, request = match
+    return target_uid, user_data, index, request
+
+
+async def admin_edit_totp_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    uid = query.from_user.id
+    if not can_edit_totp(uid):
+        await query.answer("🚫 ليس لديك صلاحية تغيير رمز المصادقة.", show_alert=True)
+        return
+    parts = query.data.split(":")
+    try:
+        target_uid = int(parts[1])
+        token = parts[2]
+    except (IndexError, ValueError):
+        await query.answer(t(uid, "msg_error"), show_alert=True)
+        return
+    match = find_pending_request(get_user(target_uid), token)
+    if match is None:
+        await query.edit_message_text(t(uid, "appr_not_found"),
+                                      reply_markup=kb_single(t(uid, "appr_btn_requests"), "admin_requests:0"))
+        return
+    index, request = match
+    if admin_already_rejected(request, uid):
+        await query.edit_message_text(t(uid, "appr_not_found"),
+                                      reply_markup=kb_single(t(uid, "appr_btn_requests"), "admin_requests:0"))
+        return
+    # المشرفون المقيَّدون ببريد الاسترداد: نفس شروط إدخال 2FA العادي
+    if recovery_check_applies(uid):
+        if not recovery_can_complete(uid):
+            await query.answer("🚫 المالك لم يمنحك صلاحية «الإكمال».", show_alert=True)
+            return
+        if not request.get("recovery_verified"):
+            await admin_recovery_step(update, context, target_uid, token)
+            return
+    context.user_data["admin_completing_uid"] = target_uid
+    context.user_data["admin_completing_index"] = index
+    context.user_data["admin_completing_token"] = token
+    context.user_data["admin_approval_step"] = "editing_totp"
+    current = request.get("totp") or ""
+    cur_line = (f"🔐 المفتاح الحالي: <code>{tg_html_escape(current)}</code>\n\n" if current
+                else "🔐 لا يوجد مفتاح مصادقة حالياً.\n\n")
+    await query.edit_message_text(
+        f"✏️ <b>تغيير رمز المصادقة</b>\n\n📧 <code>{tg_html_escape(request.get('email', ''))}</code>\n\n"
+        f"{cur_line}"
+        "📌 أرسل المفتاح الجديد (32 حرفاً Base32).\n\n<i>أو اكتب «إلغاء»</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_single(t(uid, "btn_cancel"), f"admin_completion_cancel:{target_uid}:{token}"))
+
+
+async def handle_admin_edit_totp_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    text = update.message.text.strip()
+    if text.casefold() in {"إلغاء", "الغاء", "cancel", "отмена"}:
+        _clear_admin_edit_state(context)
+        await update.message.reply_text(t(uid, "msg_cancelled"),
+                                        reply_markup=kb_single(t(uid, "appr_btn_requests"), "admin_requests:0"))
+        return
+    if not can_edit_totp(uid):  # أُلغيت الصلاحية أثناء الإدخال
+        _clear_admin_edit_state(context)
+        await update.message.reply_text("🚫 ليس لديك صلاحية تغيير رمز المصادقة.")
+        return
+    cleaned = text.replace(" ", "").upper()
+    if len(cleaned) != 32 or not re.match(r'^[A-Z2-7]{32}$', cleaned):
+        await update.message.reply_text(t(uid, "add_totp_invalid"))
+        return
+    try:
+        pyotp.TOTP(cleaned).now()
+    except Exception:
+        await update.message.reply_text(t(uid, "add_totp_bad"))
+        return
+    found = await _edit_target_request(update, context)
+    if found is None:
+        return
+    target_uid, user_data, index, request = found
+    old = request.get("totp", "")
+    if old and old == cleaned:
+        await update.message.reply_text("ℹ️ هذا هو نفس المفتاح الحالي. أرسل مفتاحاً مختلفاً أو «إلغاء».")
+        return
+
+    pending = user_data.get("pending_requests", [])
+    # نحتفظ بأول مفتاح أرسله العضو للمراجعة
+    if "totp_original" not in pending[index]:
+        pending[index]["totp_original"] = old
+    pending[index]["totp"] = cleaned
+    pending[index]["has_totp"] = True
+    pending[index]["totp_edited_by"] = uid
+    pending[index]["totp_edited_at"] = datetime.now(timezone.utc).isoformat()
+    user_data["pending_requests"] = pending
+    save_user(target_uid, user_data)
+    try:
+        await update.message.delete()  # الرسالة تحتوي المفتاح
+    except Exception:
+        pass
+    _clear_admin_edit_state(context)
+
+    email = pending[index].get("email", "")
+    tok = account_callback_token(email)
+    await update.effective_chat.send_message(
+        f"✅ تم تغيير رمز المصادقة للإيميل <code>{tg_html_escape(email)}</code>.\n"
+        "اضغط «إرسال كود» للتأكد أن المفتاح الجديد يعمل.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_vertical([
+            _admin_send_code_button(target_uid, tok),
+            (t(uid, "appr_btn_back_detail"), f"admin_request_detail:{target_uid}:{tok}"),
+        ]))
+    if uid != OWNER_ID:
+        try:
+            await context.bot.send_message(
+                chat_id=OWNER_ID,
+                text=(f"✏️ <b>تغيير رمز مصادقة</b>\n\n👮 الأدمن: <code>{uid}</code>\n"
+                      f"👤 العضو: <code>{target_uid}</code>\n📧 <code>{tg_html_escape(email)}</code>\n"
+                      f"🔐 القديم: <code>{_mask_secret(old)}</code>\n🔐 الجديد: <code>{_mask_secret(cleaned)}</code>"),
+                parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+
+
+async def admin_edit_price_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    uid = query.from_user.id
+    if not can_edit_totp(uid):
+        await query.answer("🚫 ليس لديك صلاحية تغيير السعر.", show_alert=True)
+        return
+    parts = query.data.split(":")
+    try:
+        target_uid = int(parts[1])
+        token = parts[2]
+    except (IndexError, ValueError):
+        await query.answer(t(uid, "msg_error"), show_alert=True)
+        return
+    match = find_pending_request(get_user(target_uid), token)
+    if match is None:
+        await query.edit_message_text(t(uid, "appr_not_found"),
+                                      reply_markup=kb_single(t(uid, "appr_btn_requests"), "admin_requests:0"))
+        return
+    index, request = match
+    if admin_already_rejected(request, uid):
+        await query.edit_message_text(t(uid, "appr_not_found"),
+                                      reply_markup=kb_single(t(uid, "appr_btn_requests"), "admin_requests:0"))
+        return
+    acc_type = request.get("account_type", "old")
+    cap = cents_to_money(money_to_cents(get_tier_prices(acc_type)["tier_3"]))
+    context.user_data["admin_completing_uid"] = target_uid
+    context.user_data["admin_completing_index"] = index
+    context.user_data["admin_completing_token"] = token
+    context.user_data["admin_approval_step"] = "editing_price"
+    cap_line = "" if uid == OWNER_ID else f"\n🔝 الحد الأقصى: <b>${cap:.2f}</b>"
+    await query.edit_message_text(
+        f"💲 <b>تغيير سعر العضو</b>\n\n📧 <code>{tg_html_escape(request.get('email', ''))}</code>\n"
+        f"💰 السعر الحالي: <b>${float(request.get('amount', 0.0)):.2f}</b>{cap_line}\n\n"
+        "📌 أرسل السعر الجديد (مثال: <code>0.35</code>).\n\n<i>أو اكتب «إلغاء»</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_single(t(uid, "btn_cancel"), f"admin_completion_cancel:{target_uid}:{token}"))
+
+
+async def handle_admin_edit_price_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    text = update.message.text.strip()
+    if text.casefold() in {"إلغاء", "الغاء", "cancel", "отмена"}:
+        _clear_admin_edit_state(context)
+        await update.message.reply_text(t(uid, "msg_cancelled"),
+                                        reply_markup=kb_single(t(uid, "appr_btn_requests"), "admin_requests:0"))
+        return
+    if not can_edit_totp(uid):
+        _clear_admin_edit_state(context)
+        await update.message.reply_text("🚫 ليس لديك صلاحية تغيير السعر.")
+        return
+    try:
+        new_cents = money_to_cents(Decimal(text.translate(_ARABIC_DIGITS).replace("$", "").strip()))
+    except Exception:
+        await update.message.reply_text("⚠️ أرسل رقماً صحيحاً، مثال: 0.35")
+        return
+    found = await _edit_target_request(update, context)
+    if found is None:
+        return
+    target_uid, user_data, index, request = found
+    acc_type = request.get("account_type", "old")
+    cap_cents = money_to_cents(get_tier_prices(acc_type)["tier_3"])
+    if new_cents <= 0:
+        await update.message.reply_text("⚠️ السعر يجب أن يكون أكبر من صفر.")
+        return
+    if uid != OWNER_ID and new_cents > cap_cents:
+        await update.message.reply_text(f"⚠️ لا يمكن تجاوز الحد الأقصى ${cents_to_money(cap_cents):.2f}.")
+        return
+    old_amount = cents_to_money(money_to_cents(request.get("amount", 0.0)))
+    new_amount = cents_to_money(new_cents)
+    if new_amount == old_amount:
+        await update.message.reply_text("ℹ️ هذا هو نفس السعر الحالي. أرسل سعراً مختلفاً أو «إلغاء».")
+        return
+
+    pending = user_data.get("pending_requests", [])
+    if "amount_before_edit" not in pending[index]:
+        pending[index]["amount_before_edit"] = old_amount
+    pending[index]["amount"] = new_amount
+    pending[index]["amount_edited_by"] = uid
+    pending[index]["amount_edited_at"] = datetime.now(timezone.utc).isoformat()
+    user_data["pending_requests"] = pending
+    # الرصيد المعلّق للعضو يتبع سعر الطلب (يُخصم السعر الجديد عند القبول أو الرفض)
+    user_data["pending_balance"] = clamp_money(
+        float(user_data.get("pending_balance", 0.0)) - old_amount + new_amount)
+    email = pending[index].get("email", "")
+    add_transaction(user_data, "hold", new_amount - old_amount,
+                    f"تعديل سعر الطلب من ${old_amount:.2f} إلى ${new_amount:.2f} (أدمن {uid})", email)
+    save_user(target_uid, user_data)
+    _clear_admin_edit_state(context)
+
+    tok = account_callback_token(email)
+    await update.message.reply_text(
+        f"✅ تم تغيير السعر من <b>${old_amount:.2f}</b> إلى <b>${new_amount:.2f}</b>\n"
+        f"📧 <code>{tg_html_escape(email)}</code>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_single(t(uid, "appr_btn_back_detail"), f"admin_request_detail:{target_uid}:{tok}"))
+    try:
+        await context.bot.send_message(
+            chat_id=target_uid,
+            text=t(target_uid, "member_price_changed", email=tg_html_escape(email),
+                   old=f"{old_amount:.2f}", new=f"{new_amount:.2f}"),
+            parse_mode=ParseMode.HTML)
+    except Exception:
+        pass
+    if uid != OWNER_ID:
+        try:
+            await context.bot.send_message(
+                chat_id=OWNER_ID,
+                text=(f"💲 <b>تغيير سعر عضو</b>\n\n👮 الأدمن: <code>{uid}</code>\n"
+                      f"👤 العضو: <code>{target_uid}</code>\n📧 <code>{tg_html_escape(email)}</code>\n"
+                      f"💰 ${old_amount:.2f} ← ${new_amount:.2f}"),
+                parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+
+
+# ---------- المالك: تحديد الأدمن الذين يملكون صلاحية التعديل ----------
+async def totp_editors_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query.from_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    selected = totp_edit_admins()
+    admins = sorted(int(a) for a in load_admins())
+    buttons = [(f"{'✅' if a in selected else '⬜'} {a}", f"totp_editor_toggle:{a}") for a in admins]
+    buttons.append(("🔙 الإدارية", "admin_management"))
+    text = ("🔐 <b>صلاحية تعديل رمز المصادقة والسعر</b>\n\n"
+            "✅ = أدمن موثوق: يستطيع استبدال رمز المصادقة الخاطئ وتغيير السعر الذي يُمنح للعضو.\n"
+            "⬜ = لا يرى هذه الأزرار.\n\n"
+            "اضغط اسم الأدمن للتبديل." + ("" if admins else "\n\nلا يوجد أدمن حالياً."))
+    try:
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb_vertical(buttons))
+    except Exception as exc:
+        if "not modified" not in str(exc).lower():
+            raise
+
+
+async def totp_editor_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query.from_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    try:
+        admin_id = int(query.data.split(":")[1])
+    except (IndexError, ValueError):
+        return
+    selected = set(totp_edit_admins())
+    selected.symmetric_difference_update({admin_id})
+    config = dict(load_config())
+    config["totp_edit_admins"] = sorted(selected)
+    save_config(config)
+    await totp_editors_menu(update, context)
+
 
 
 __all__ = [name for name in globals() if not name.startswith("__")]

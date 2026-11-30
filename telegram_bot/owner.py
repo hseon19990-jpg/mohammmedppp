@@ -2505,6 +2505,7 @@ async def admin_management(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("➕ إضافة أدمن", "add_admin"),
         ("🗑️ مسح أدمن", "remove_admin_menu"),
         ("📮 شرط بريد الاسترداد", "recovery_admins_menu"),
+        ("🔐 صلاحية تعديل المصادقة والسعر", "totp_editors_menu"),
         ("🔙 إعدادات المالك", "owner_panel"),
     ]
     current = "\n".join(f"• `{a}`" for a in sorted(admins)) if admins else "_لا يوجد أدمن حالياً_"

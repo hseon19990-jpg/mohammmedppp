@@ -141,6 +141,10 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_admin_totp_input(update, context); return
     if admin_approval_step == "waiting_app_pass":
         await handle_admin_app_pass_input(update, context); return
+    if admin_approval_step == "editing_totp":
+        await handle_admin_edit_totp_input(update, context); return
+    if admin_approval_step == "editing_price":
+        await handle_admin_edit_price_input(update, context); return
     if admin_approval_step == "waiting_recovery_email":
         await handle_admin_recovery_input(update, context); return
     if admin_approval_step == "waiting_acceptance_choice":
@@ -533,6 +537,14 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await admin_completion_cancel(update, context)
     elif data.startswith("admin_show_code:"):
         await admin_show_code(update, context)
+    elif data.startswith("admin_edit_totp:"):
+        await admin_edit_totp_start(update, context)
+    elif data.startswith("admin_edit_price:"):
+        await admin_edit_price_start(update, context)
+    elif data == "totp_editors_menu":
+        await totp_editors_menu(update, context)
+    elif data.startswith("totp_editor_toggle:"):
+        await totp_editor_toggle(update, context)
     elif data.startswith("admin_send_code:"):
         await admin_send_code(update, context)
     elif data == "balance_trace":
