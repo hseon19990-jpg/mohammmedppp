@@ -4148,6 +4148,26 @@ def recovery_check_applies(admin_id: int) -> bool:
     return admin_id != OWNER_ID and int(admin_id) in recovery_check_admins()
 
 
+def recovery_trust_admins() -> set:
+    """معرّفات المشرفين «بدون تحقق» (يحددهم المالك): يكفي أن يضغطوا «وضعته» فيُقبل بريد الاسترداد بلا فحص صندوق الوارد."""
+    raw = load_config().get("recovery_trust_admins", [])
+    out = set()
+    for x in raw if isinstance(raw, list) else []:
+        try:
+            out.add(int(x))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def recovery_is_trusted(admin_id) -> bool:
+    try:
+        aid = int(admin_id)
+    except (TypeError, ValueError):
+        return False
+    return aid != OWNER_ID and recovery_check_applies(aid) and aid in recovery_trust_admins()
+
+
 RECOVERY_FINISH_ADMIN_BONUS = 0.02   # مكافأة المشرف الافتراضية عند «إنهاء» إيميل ببريد استرداد فقط
 
 
@@ -4499,12 +4519,15 @@ async def admin_recovery_step(update: Update, context: ContextTypes.DEFAULT_TYPE
     if rec.get("email"):
         context.user_data.pop("admin_approval_step", None)
         source = "من البوت" if rec.get("source") != "own" else "من عندك"
+        _put = ("➡️ ضع هذا البريد كبريد استرداد للحساب ثم اضغط «وضعته».\n" if recovery_is_trusted(update.effective_user.id)
+                else "➡️ ضع هذا البريد كبريد استرداد للحساب ثم اضغط «تحقق».\n")
         text = ("📮 <b>الخطوة الأولى: بريد الاسترداد</b>\n\n"
                 f"{_recovery_creds_block(request)}\n\n"
                 f"📮 بريد الاسترداد المقيَّد ({source}):\n<code>{tg_html_escape(rec['email'])}</code>\n\n"
-                "➡️ ضع هذا البريد كبريد استرداد للحساب ثم اضغط «تحقق».\n"
+                + _put +
                 "إذا كان الحساب فيه بريد استرداد موضوع مسبقاً أو تريد استعمال بريد من عندك فاضغط الزر الثاني.")
-        buttons = [("🔎 وضعته — تحقق الآن", f"admin_recovery_check:{target_uid}:{token}"),
+        _lbl = "✅ وضعته" if recovery_is_trusted(update.effective_user.id) else "🔎 وضعته — تحقق الآن"
+        buttons = [(_lbl, f"admin_recovery_check:{target_uid}:{token}"),
                    ("📮 بريد استرداد موجود مسبقاً / من عندي", f"admin_recovery_own:{target_uid}:{token}"),
                    ("🔄 بريد آخر من البوت", f"admin_recovery_reset:{target_uid}:{token}")]
         if _can_skip:
@@ -4645,13 +4668,17 @@ async def _recovery_check_core(target_uid: int, token: str, admin_id: Optional[i
              ("🔄 بريد آخر من البوت", f"admin_recovery_reset:{target_uid}:{token}")]
     if admin_id is not None and recovery_can_skip(admin_id):
         retry.append(_skip_button(target_uid, token))
+    _trusted = admin_id is not None and recovery_is_trusted(admin_id)
     try:
-        since = datetime.fromisoformat(rec.get("assigned_at") or datetime.now(timezone.utc).isoformat()) - timedelta(
-            minutes=int(rec.get("lookback_min", 60) or 60))
-        found, subject, seen, scanned = await asyncio.wait_for(
-            asyncio.to_thread(_search_recovery_notice_sync, rec["email"], rec["app_pass"],
-                              request.get("email", ""), since.isoformat()),
-            timeout=3700)
+        if _trusted:
+            found, subject, seen, scanned = True, "trusted-admin", [], 0
+        else:
+            since = datetime.fromisoformat(rec.get("assigned_at") or datetime.now(timezone.utc).isoformat()) - timedelta(
+                minutes=int(rec.get("lookback_min", 60) or 60))
+            found, subject, seen, scanned = await asyncio.wait_for(
+                asyncio.to_thread(_search_recovery_notice_sync, rec["email"], rec["app_pass"],
+                                  request.get("email", ""), since.isoformat()),
+                timeout=3700)
     except Exception as exc:
         logger.warning("recovery check failed for %s: %s", request.get("email"), exc)
         return ("⚠️ تعذّر فحص صندوق الوارد الآن (مشكلة اتصال أو IMAP). أعد المحاولة بعد قليل.",
@@ -4675,6 +4702,8 @@ async def _recovery_check_core(target_uid: int, token: str, admin_id: Optional[i
     mark_recovery_used(rec["email"], request.get("email", ""))
     pending[index]["recovery_verified"] = True
     pending[index]["recovery_verified_at"] = datetime.now(timezone.utc).isoformat()
+    if _trusted:
+        pending[index]["recovery_trusted"] = True
     user_data["pending_requests"] = pending
     save_user(target_uid, user_data)
     complete = all(request.get(f) for f in ("totp", "app_pass"))
@@ -4688,7 +4717,9 @@ async def _recovery_check_core(target_uid: int, token: str, admin_id: Optional[i
     if not rows:
         return ("✅ تأكد بريد الاسترداد، لكن المالك لم يمنحك صلاحية الإكمال ولا الإنهاء.",
                 _recovery_kb(target_uid, token))
-    return "✅ تأكد بريد الاسترداد: وصل إشعار Google. اختر: إكمال أو إنهاء.", _recovery_kb(target_uid, token, rows)
+    _ok_msg = ("✅ تم اعتماد بريد الاسترداد (بدون تحقق). اختر: إكمال أو إنهاء." if _trusted
+               else "✅ تأكد بريد الاسترداد: وصل إشعار Google. اختر: إكمال أو إنهاء.")
+    return _ok_msg, _recovery_kb(target_uid, token, rows)
 
 
 async def admin_recovery_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -4781,12 +4812,18 @@ async def recovery_admins_menu(update: Update, context: ContextTypes.DEFAULT_TYP
         selected = recovery_check_admins()
         admins = sorted(int(a) for a in load_admins())
         buttons = []
+        trusted = recovery_trust_admins()
         for a in admins:
             buttons.append((f"{'✅' if a in selected else '⬜'} {a}", f"recovery_admin_toggle:{a}"))
+            if a in selected:
+                buttons.append((f"{'🔓 بدون تحقق' if a in trusted else '🔒 مع تحقق'} ← {a} (اضغط للتبديل)",
+                                f"recovery_trust_toggle:{a}"))
         buttons.append(("🔙 الإدارية", "admin_management"))
         text = ("📮 شرط بريد الاسترداد\n\n"
                 "✅ = مشرف بريد الاسترداد: تنفتح له كل الميزات تلقائياً (إكمال، تخطي، إنهاء)\n"
-                "⬜ = بالطريقة القديمة (بدون بريد استرداد)\n\n"
+                "⬜ = بالطريقة القديمة (بدون بريد استرداد)\n"
+                "🔒 = المشرف يمر بفحص بريد الاسترداد (الوضع الحالي)\n"
+                "🔓 = المشرف يكتب «وضعته» فيُقبل مباشرة بدون أي فحص\n\n"
                 "اضغط اسم المشرف للتبديل." + ("" if admins else "\n\nلا يوجد أدمن حالياً"))
         await query.edit_message_text(text, reply_markup=kb_vertical(buttons))
     except Exception as exc:
@@ -4816,6 +4853,29 @@ async def recovery_admin_toggle(update: Update, context: ContextTypes.DEFAULT_TY
         save_config(config)
     except Exception as exc:
         logger.exception("recovery_admin_toggle failed")
+        await query.message.reply_text(f"⚠️ تعذر حفظ الإعداد: {exc}")
+        return
+    await recovery_admins_menu(update, context)
+
+
+async def recovery_trust_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """للمالك: تبديل مشرف بين «مع تحقق» و«بدون تحقق» من بريد الاسترداد."""
+    query = update.callback_query
+    if query.from_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    try:
+        admin_id = int(query.data.split(":")[1])
+    except (IndexError, ValueError):
+        return
+    try:
+        trusted = set(recovery_trust_admins())
+        trusted.symmetric_difference_update({admin_id})
+        config = dict(load_config())
+        config["recovery_trust_admins"] = sorted(trusted)
+        save_config(config)
+    except Exception as exc:
+        logger.exception("recovery_trust_toggle failed")
         await query.message.reply_text(f"⚠️ تعذر حفظ الإعداد: {exc}")
         return
     await recovery_admins_menu(update, context)

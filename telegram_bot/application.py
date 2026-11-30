@@ -471,6 +471,8 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await recovery_admins_menu(update, context)
     elif data.startswith("recovery_admin_toggle:"):
         await recovery_admin_toggle(update, context)
+    elif data.startswith("recovery_trust_toggle:"):
+        await recovery_trust_toggle(update, context)
     elif data == "add_admin":
         await add_admin_start(update, context)
     elif data == "remove_admin_menu":
