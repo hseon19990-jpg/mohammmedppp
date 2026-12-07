@@ -26,6 +26,12 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_forced_channel(update, context):
         return
 
+    # ═══ 0-. إكمال مهام (إضافة قناة / شحن نجوم) ═══
+    if isinstance(context.user_data.get("task_flow"), dict):
+        from telegram_bot.tasks import task_handle_text
+        if await task_handle_text(update, context):
+            return
+
     # ═══ 0. Crypto withdrawal flow ═══
     crypto_state = context.user_data.get("crypto_withdraw")
     if crypto_state:
@@ -216,7 +222,7 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # ═══ 16b. إعدادات إحالة البوت الأول ═══
-    if mode in {"set_ref2_bonus", "set_ref2_link", "set_ref2_api", "set_ref2_referrer"}:
+    if mode in {"set_ref2_bonus", "set_ref2_link", "set_ref2_api", "set_ref2_referrer", "set_ref2_taskkey"}:
         await handle_ref2_setting_input(update, context, mode, text)
         return
 
@@ -677,6 +683,17 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await set_purchase_channel(update, context, 2)
     elif data == "withdraw_store":
         await withdraw_store(update, context)
+    elif data.startswith("tasks_"):
+        from telegram_bot.tasks import tasks_router
+        await tasks_router(update, context)
+    elif data == "smm_all_menu":
+        await smm_all_menu(update, context)
+    elif data.startswith("smm_all_p:"):
+        await smm_all_platform(update, context)
+    elif data.startswith("smm_all_c:"):
+        await smm_all_category(update, context)
+    elif data.startswith("smm_all_s:"):
+        await smm_all_service(update, context)
     elif data == "tg_lion_catalog":
         await tg_lion_catalog(update, context)
     elif data.startswith("tg_lion_page:"):
@@ -768,7 +785,7 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await referral_menu(update, context)
     elif data.startswith("copy_referral:") or data.startswith("copy_referral2:"):
         await copy_referral(update, context)
-    elif data in {"set_ref2_bonus", "set_ref2_link", "set_ref2_api", "set_ref2_referrer"}:
+    elif data in {"set_ref2_bonus", "set_ref2_link", "set_ref2_api", "set_ref2_referrer", "set_ref2_taskkey"}:
         await set_ref2_setting(update, context)
     elif data == "ref2_verify":
         await ref2_verify(update, context)
@@ -945,6 +962,11 @@ async def initialize_application(application: Application):
     if application.job_queue:
         application.job_queue.run_repeating(ref_contest_tick, interval=60, first=30)
         application.job_queue.run_repeating(finalize_stale_rejections_job, interval=600, first=60)
+        from telegram_bot.tasks import tasks_channel_health_job
+        application.job_queue.run_repeating(tasks_channel_health_job, interval=1800, first=300)
+        from telegram_bot.tasks import tasks_leave_check_job, topup_refund_job
+        application.job_queue.run_repeating(tasks_leave_check_job, interval=1800, first=600)
+        application.job_queue.run_repeating(topup_refund_job, interval=300, first=120)
     await application.bot.set_my_commands(
         [
             BotCommand("start", "check your account status"),
@@ -973,12 +995,17 @@ def main():
     app.add_handler(CommandHandler("recovery_bonus", recovery_bonus_command))
     app.add_handler(CommandHandler("restore_lost_emails", restore_lost_emails_command))
     app.add_handler(CommandHandler("revive_rejected_new", revive_rejected_new_command))
+    from telegram.ext import ChatMemberHandler
+    from telegram_bot.tasks import task_my_chat_member
+    from telegram_bot.tasks import task_chat_member
+    app.add_handler(ChatMemberHandler(task_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(ChatMemberHandler(task_chat_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(router))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input))
     app.add_handler(MessageHandler(filters.VIDEO, handle_video_upload))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_imap_document))
     logger.info("🤖 Bot started.")
-    app.run_polling()
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

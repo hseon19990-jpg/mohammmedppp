@@ -1103,6 +1103,7 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buttons = []
         if master_on:
             buttons.append(("🎖️ ماستر وأرصدة", "master_balances_menu"))
+        buttons.append(("🚀 رشق لكل شيء", "smm_all_menu"))
         if crypto_on:
             buttons.append(("💎 سحب عملات رقمية", "crypto_withdraw_menu"))
         buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
@@ -1115,6 +1116,7 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buttons.append(("🎖️ ماستر وأرصدة", "master_balances_menu"))
     if lion_visible:
         buttons.append(("🌍 حسابات لكل الدول", "tg_lion_catalog"))
+    buttons.append(("🚀 رشق لكل شيء", "smm_all_menu"))
     if crypto_on:
         buttons.append(("💎 سحب عملات رقمية", "crypto_withdraw_menu"))
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
@@ -1751,6 +1753,7 @@ async def referral_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
                ("🔗 رابط البوت الأول", "set_ref2_link"),
                ("🌐 رابط API للبوت الأول", "set_ref2_api"),
                ("👤 حساب الإحالة الثاني", "set_ref2_referrer"),
+               ("🔑 مفتاح المهام والشحن", "set_ref2_taskkey"),
                ("🏆 مسابقة الإحالات", "rc_menu"),
                ("📊 إحصائيات", "referral_stats"),
                ("🔙 إعدادات المالك", "owner_panel")]
@@ -1760,7 +1763,8 @@ async def referral_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🔗 رابط البوت الأول: `{ref2_link}`\n"
         f"🌐 رابط API: `{ref2_api}`\n"
         f"👤 حساب الإحالة الثاني (يجب أن تصله الإحالة): `{config.get('ref2_expected_referrer') or 'غير مضبوط'}`\n"
-        f"🔑 مفتاح PARTNER\\_API\\_KEY: {key_state}",
+        f"🔑 مفتاح PARTNER\\_API\\_KEY: {key_state}\n"
+        f"🔑 مفتاح المهام والشحن: {'✅ مضبوط' if get_task_link_key() else '❌ غير مضبوط'}",
         parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
 
 
@@ -1776,6 +1780,8 @@ async def set_ref2_setting(update: Update, context: ContextTypes.DEFAULT_TYPE):
                           "سيظهر نفسه لكل الأعضاء دون أي تغيير."),
         "set_ref2_referrer": ("👤 أرسل يوزر أو آيدي حسابك الثاني في البوت الأول (الذي وضعت رابط إحالته).\n"
                              "لن تُحتسب الإحالة إلا إذا سجّلها البوت الأول لهذا الحساب. أرسل `-` لإلغاء الشرط."),
+        "set_ref2_taskkey": ("🔑 أرسل كلمة سر المهام والشحن (8 أحرف فأكثر، بلا مسافات).\n"
+                             "يجب أن تكون نفس القيمة التي تضعها في بوت الرشق من «استرجاع النجوم ← مفتاح الربط»."),
         "set_ref2_api": ("🌐 أرسل رابط خادم البوت الأول، مثل `https://your-bot.up.railway.app`.\n"
                          "المفتاح السري يوضع في متغير البيئة `PARTNER_API_KEY` في البوتين بنفس القيمة."),
     }
@@ -1845,6 +1851,17 @@ async def handle_ref2_setting_input(update: Update, context: ContextTypes.DEFAUL
         else:
             await update.message.reply_text("⚠️ أرسل يوزر أو آيدي صالحاً.")
             return True
+    elif mode == "set_ref2_taskkey":
+        value = text.strip()
+        if len(value) < 8 or len(value) > 128 or any(ch.isspace() for ch in value):
+            await update.message.reply_text("⚠️ المفتاح لا يقل عن 8 أحرف وبلا مسافات. أرسله من جديد:")
+            return True
+        config["task_link_key"] = value
+        try:
+            await update.message.delete()  # لا نترك المفتاح ظاهراً في المحادثة
+        except Exception:
+            pass
+        reply = "✅ تم حفظ مفتاح المهام والشحن."
     elif mode == "set_ref2_link":
         link = normalize_partner_link(text)
         if not link:
@@ -3599,6 +3616,167 @@ async def process_pending_referrals(update: Update, context: ContextTypes.DEFAUL
         await show_ref2_activation(update, context)
         return True
     return False
+
+
+# ==================== رشق لكل شيء (خدمات بوت الرشق) ====================
+_SMM_ALL_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
+_SMM_ALL_TTL = 60  # ثانية
+
+
+def get_task_link_key() -> str:
+    """مفتاح ربط المهام/الخدمات/الشحن مع بوت الرشق: يُضبط من إعدادات الإحالة داخل البوت."""
+    return str(load_config().get("task_link_key") or "").strip()
+
+
+def _fetch_smm_services_sync() -> Optional[dict]:
+    """يجلب قائمة خدمات الرشق من بوت الرشق (نقطة /partner/smm-services).
+
+    يستخدم نفس رابط الربط (ref2_api_url) لكن بمفتاح المهام والشحن (task_link_key) المضبوط من إعدادات الإحالة.
+    """
+    api = normalize_partner_api_url(str(load_config().get("ref2_api_url") or ""))
+    key = get_task_link_key()
+    if not api or not key:
+        return None
+    request = urllib.request.Request(
+        f"{api}/partner/smm-services",
+        headers={"X-Partner-Key": key, "Accept": "application/json",
+                 "User-Agent": "mohammmedppp-bot"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read(2_000_000).decode("utf-8"))
+    except Exception as exc:
+        logger.warning("SMM services request failed (%s)", type(exc).__name__)
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("platforms"), list):
+        return None
+    return payload
+
+
+async def _get_smm_services() -> Optional[dict]:
+    now = time.time()
+    cached = _SMM_ALL_CACHE.get("data")
+    if cached is not None and now - float(_SMM_ALL_CACHE.get("at") or 0) < _SMM_ALL_TTL:
+        return cached
+    data = await asyncio.to_thread(_fetch_smm_services_sync)
+    if data is not None:
+        _SMM_ALL_CACHE["data"] = data
+        _SMM_ALL_CACHE["at"] = now
+        return data
+    return cached  # آخر نسخة ناجحة إن وُجدت (قد تكون None)
+
+
+async def _smm_all_show(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                        text: str, buttons: list):
+    await _send_or_edit(update, context, text, kb_vertical(buttons))
+
+
+async def smm_all_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """قسم «رشق لكل شيء»: المنصات كما تظهر في بوت الرشق."""
+    if not await check_forced_channel(update, context):
+        return
+    if update.callback_query:
+        try:
+            await update.callback_query.answer()
+        except Exception:
+            pass
+    data = await _get_smm_services()
+    back = ("🔙 قسم السحب", "withdraw_store")
+    if data is None:
+        await _smm_all_show(update, context,
+                            "⚠️ تعذر تحميل خدمات الرشق حالياً. حاول مرة أخرى بعد قليل.",
+                            [back])
+        return
+    platforms = data.get("platforms") or []
+    if not platforms:
+        await _smm_all_show(update, context, "📭 لا توجد خدمات رشق متاحة حالياً.", [back])
+        return
+    buttons = [(str(p.get("label") or p.get("key")), f"smm_all_p:{p.get('key')}")
+               for p in platforms]
+    buttons.append(back)
+    await _smm_all_show(update, context, "🚀 *رشق لكل شيء*\nاختر المنصة:", buttons)
+
+
+async def smm_all_platform(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_forced_channel(update, context):
+        return
+    plat_key = update.callback_query.data.split(":", 1)[1]
+    try:
+        await update.callback_query.answer()
+    except Exception:
+        pass
+    data = await _get_smm_services()
+    back = ("🔙 رجوع", "smm_all_menu")
+    plat = next((p for p in (data or {}).get("platforms", []) if p.get("key") == plat_key), None)
+    if not plat:
+        await _smm_all_show(update, context, "⚠️ هذه المنصة غير متاحة حالياً.", [back])
+        return
+    buttons = [(str(c.get("label") or c.get("key")), f"smm_all_c:{plat_key}:{c.get('key')}")
+               for c in plat.get("categories", [])]
+    buttons.append(back)
+    await _smm_all_show(update, context,
+                        f"{md_escape_simple(plat.get('label'))}\nاختر القسم:", buttons)
+
+
+async def smm_all_category(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_forced_channel(update, context):
+        return
+    parts = update.callback_query.data.split(":", 2)
+    plat_key, cat_key = (parts + ["", ""])[1:3]
+    try:
+        await update.callback_query.answer()
+    except Exception:
+        pass
+    data = await _get_smm_services()
+    back = ("🔙 رجوع", f"smm_all_p:{plat_key}")
+    plat = next((p for p in (data or {}).get("platforms", []) if p.get("key") == plat_key), None)
+    cat = next((c for c in (plat or {}).get("categories", []) if c.get("key") == cat_key), None)
+    if not cat:
+        await _smm_all_show(update, context, "⚠️ هذا القسم غير متاح حالياً.", [back])
+        return
+    buttons = [(f"🔹 {s.get('name')}", f"smm_all_s:{s.get('id')}")
+               for s in cat.get("services", [])]
+    buttons.append(back)
+    await _smm_all_show(update, context,
+                        f"📦 *{md_escape_simple(cat.get('label'))}*\nاختر الخدمة المطلوبة:",
+                        buttons)
+
+
+async def smm_all_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_forced_channel(update, context):
+        return
+    try:
+        svc_id = int(update.callback_query.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        svc_id = -1
+    try:
+        await update.callback_query.answer()
+    except Exception:
+        pass
+    data = await _get_smm_services()
+    found = None
+    for p in (data or {}).get("platforms", []):
+        for c in p.get("categories", []):
+            for s in c.get("services", []):
+                if s.get("id") == svc_id:
+                    found = (p, c, s)
+    if not found:
+        await _smm_all_show(update, context, "⚠️ هذه الخدمة غير متاحة حالياً.",
+                            [("🔙 رجوع", "smm_all_menu")])
+        return
+    p, c, s = found
+    text = (f"🔹 *{md_escape_simple(s.get('name'))}*\n\n"
+            f"📉 الحد الأدنى: {s.get('min')}\n"
+            f"📈 الحد الأعلى: {s.get('max')}")
+    await _smm_all_show(update, context, text,
+                        [("🔙 رجوع", f"smm_all_c:{p.get('key')}:{c.get('key')}")])
+
+
+def md_escape_simple(value: Any) -> str:
+    """يهرّب رموز Markdown القديمة حتى لا تكسر أسماء الخدمات الرسالة."""
+    text = str(value or "")
+    for ch in ("_", "*", "`", "["):
+        text = text.replace(ch, "\\" + ch)
+    return text
 
 
 def _fetch_partner_status_sync(user_id: int) -> Optional[dict]:

@@ -10,6 +10,7 @@ async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_forced_channel(update, context):
         return
     clear_edit_state(context)
+    context.user_data.pop("task_flow", None)
     SESSIONS.pop(update.effective_user.id, None)
     save_sessions()
     user = update.effective_user
@@ -50,6 +51,7 @@ async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         (t(uid, "btn_rejected"), "rejected_emails"),
         (t(uid, "btn_tutorials"), "tutorials"),
         (t(uid, "btn_store"), "withdraw_store"),
+        ("✅ إكمال مهام", "tasks_menu"),
         (t(uid, "btn_referral"), "referral_menu"),
         (t(uid, "btn_edit_accounts"), "edit_my_accounts"),
         (t(uid, "btn_language"), "language_menu"),
