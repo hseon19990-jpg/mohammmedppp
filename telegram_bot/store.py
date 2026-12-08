@@ -3768,7 +3768,8 @@ async def smm_all_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📉 الحد الأدنى: {s.get('min')}\n"
             f"📈 الحد الأعلى: {s.get('max')}")
     await _smm_all_show(update, context, text,
-                        [("🔙 رجوع", f"smm_all_c:{p.get('key')}:{c.get('key')}")])
+                        [("🛒 اطلب الخدمة", f"smm_buy:{svc_id}"),
+                         ("🔙 رجوع", f"smm_all_c:{p.get('key')}:{c.get('key')}")])
 
 
 def md_escape_simple(value: Any) -> str:

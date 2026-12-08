@@ -11,6 +11,7 @@ async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     clear_edit_state(context)
     context.user_data.pop("task_flow", None)
+    context.user_data.pop("smm_flow", None)
     SESSIONS.pop(update.effective_user.id, None)
     save_sessions()
     user = update.effective_user

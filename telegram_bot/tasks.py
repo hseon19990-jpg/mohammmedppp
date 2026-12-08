@@ -639,7 +639,7 @@ def _strat_bot_base() -> str:
     return f"https://t.me/{m.group(1)}" if m else ""
 
 
-def _topup_api_sync(path: str, params: dict) -> Optional[dict]:
+def _topup_api_sync(path: str, params: dict, timeout: int = 15) -> Optional[dict]:
     api = normalize_partner_api_url(str(load_config().get("ref2_api_url") or ""))
     key = get_task_link_key()
     if not api or not key:
@@ -650,7 +650,7 @@ def _topup_api_sync(path: str, params: dict) -> Optional[dict]:
         headers={"X-Partner-Key": key, "Accept": "application/json",
                  "User-Agent": "mohammmedppp-bot"})
     try:
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read(65536).decode("utf-8"))
     except Exception as exc:
         logger.warning("Top-up request failed (%s)", type(exc).__name__)

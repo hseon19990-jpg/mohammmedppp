@@ -26,6 +26,12 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_forced_channel(update, context):
         return
 
+    # ═══ 0--. طلب خدمة رشق (الكمية ← الرابط) ═══
+    if isinstance(context.user_data.get("smm_flow"), dict):
+        from telegram_bot.smm_order import smm_handle_text
+        if await smm_handle_text(update, context):
+            return
+
     # ═══ 0-. إكمال مهام (إضافة قناة / شحن نجوم) ═══
     if isinstance(context.user_data.get("task_flow"), dict):
         from telegram_bot.tasks import task_handle_text
@@ -683,6 +689,9 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await set_purchase_channel(update, context, 2)
     elif data == "withdraw_store":
         await withdraw_store(update, context)
+    elif data.startswith("smm_buy"):
+        from telegram_bot.smm_order import smm_router
+        await smm_router(update, context)
     elif data.startswith("tasks_"):
         from telegram_bot.tasks import tasks_router
         await tasks_router(update, context)
