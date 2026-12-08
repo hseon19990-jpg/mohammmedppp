@@ -33,24 +33,27 @@ async def smm_buy_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     data = await _get_smm_services()
     found = None
+    back = "smm_all_menu"
     for p in (data or {}).get("platforms", []):
         for c in p.get("categories", []):
             for s in c.get("services", []):
                 if s.get("id") == svc_id:
                     found = s
+                    back = f"smm_all_c:{p.get('key')}:{c.get('key')}"
     if not found:
         await _show(update, context, "⚠️ هذه الخدمة غير متاحة حالياً.", [("🔙 رجوع", "smm_all_menu")])
         return
     context.user_data["smm_flow"] = {
         "stage": "qty", "svc": svc_id, "name": found.get("name"),
         "min": int(found.get("min") or 0), "max": int(found.get("max") or 0),
+        "back": back,
     }
     await _show(
         update, context,
         f"🔹 <b>{html.escape(str(found.get('name')))}</b>\n\n"
         f"📉 الحد الأدنى: {found.get('min')}\n📈 الحد الأعلى: {found.get('max')}\n\n"
         "✏️ أرسل الكمية المطلوبة:",
-        [("🔙 إلغاء", f"smm_all_s:{svc_id}")])
+        [("🔙 رجوع", back)])
 
 
 async def smm_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -58,7 +61,8 @@ async def smm_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not isinstance(flow, dict):
         return False
     stage = flow.get("stage")
-    text = (update.message.text or "").strip()
+    text = (update.message.text or "").strip().translate(
+        str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
     reply = update.message.reply_text
 
     if stage == "qty":

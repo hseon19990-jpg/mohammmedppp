@@ -3742,34 +3742,15 @@ async def smm_all_category(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def smm_all_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """الضغط على الخدمة يعرض حدودها ويطلب الكمية مباشرة (كما في بوت الرشق)."""
     if not await check_forced_channel(update, context):
         return
-    try:
-        svc_id = int(update.callback_query.data.split(":", 1)[1])
-    except (ValueError, IndexError):
-        svc_id = -1
     try:
         await update.callback_query.answer()
     except Exception:
         pass
-    data = await _get_smm_services()
-    found = None
-    for p in (data or {}).get("platforms", []):
-        for c in p.get("categories", []):
-            for s in c.get("services", []):
-                if s.get("id") == svc_id:
-                    found = (p, c, s)
-    if not found:
-        await _smm_all_show(update, context, "⚠️ هذه الخدمة غير متاحة حالياً.",
-                            [("🔙 رجوع", "smm_all_menu")])
-        return
-    p, c, s = found
-    text = (f"🔹 *{md_escape_simple(s.get('name'))}*\n\n"
-            f"📉 الحد الأدنى: {s.get('min')}\n"
-            f"📈 الحد الأعلى: {s.get('max')}")
-    await _smm_all_show(update, context, text,
-                        [("🛒 اطلب الخدمة", f"smm_buy:{svc_id}"),
-                         ("🔙 رجوع", f"smm_all_c:{p.get('key')}:{c.get('key')}")])
+    from telegram_bot.smm_order import smm_buy_start
+    await smm_buy_start(update, context)
 
 
 def md_escape_simple(value: Any) -> str:
