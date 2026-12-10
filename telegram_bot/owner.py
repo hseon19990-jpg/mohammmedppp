@@ -1751,6 +1751,11 @@ def _format_api_key(api_key):
     return f"{api_key[:6]}...{api_key[-6:]}"
 
 
+def _count_non_exhausted(apis) -> int:
+    """يحسب فقط الـ APIs غير المستنفدة (النشطة)."""
+    return sum(1 for a in apis if a.get("status") == "active")
+
+
 def _apis_menu_text() -> str:
     apis = get_api_list()
     active = [a for a in apis if a.get("status") == "active"]
@@ -1758,7 +1763,8 @@ def _apis_menu_text() -> str:
     invalid = [a for a in apis if a.get("status") == "invalid"]
     total_remaining = sum(max(0, int(a.get("limit", 0)) - int(a.get("used", 0))) for a in active)
     lines = ["🔑 *إدارة APIs*", ""]
-    lines.append(f"📊 *الإجمالي:* `{len(apis)}` / `{MAX_APIS_TOTAL}`")
+    lines.append(f"📊 *الإجمالي:* `{len(apis)}`")
+    lines.append(f"🎯 *غير المستنفدة:* `{len(active)}` / `{MAX_APIS_TOTAL}`")
     lines.append(f"🟢 *نشطة:* `{len(active)}`")
     lines.append(f"🟡 *مستنفدة:* `{len(exhausted)}`")
     lines.append(f"🔴 *معطلة:* `{len(invalid)}`")
@@ -1786,10 +1792,10 @@ async def apis_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     apis = get_api_list()
     buttons = []
-    if len(apis) < MAX_APIS_TOTAL:
+    if _count_non_exhausted(apis) < MAX_APIS_TOTAL:
         buttons.append(("➕ إضافة API جديد", "api_add_start"))
     else:
-        buttons.append(("⚠️ العدد وصل للحد الأقصى (30)", "noop"))
+        buttons.append(("⚠️ العدد وصل للحد الأقصى (3000)", "noop"))
     if apis:
         buttons.append((f"📋 عرض تفاصيل {len(apis)} API", "apis_list_details"))
     if actor.id == OWNER_ID:
@@ -1921,7 +1927,7 @@ async def api_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("🚫", show_alert=True)
         return
     apis = get_api_list()
-    if len(apis) >= MAX_APIS_TOTAL:
+    if _count_non_exhausted(apis) >= MAX_APIS_TOTAL:
         await query.answer("⚠️ العدد وصل للحد الأقصى.", show_alert=True)
         return
     if actor.id != OWNER_ID:
