@@ -249,6 +249,301 @@ def admin_balance_stats(user_data: dict, admin_id: Optional[int] = None) -> dict
     }
 
 
+# ==================== BALANCE TRACE (تتبع رصيد العضو) ====================
+def _acc_tier(rec: dict) -> str:
+    has_totp = bool(rec.get("has_totp") or str(rec.get("totp") or "").strip())
+    has_app = bool(rec.get("has_app_pass") or str(rec.get("app_pass") or "").strip())
+    if has_totp and has_app:
+        return "full"
+    if has_totp:
+        return "totp"
+    return "pass"
+
+
+_TIER_LABELS = {
+    "pass": "🔵 إيميل + باسورد فقط",
+    "totp": "🟣 إيميل + باسورد + رمز مصادقة",
+    "full": "🟢 إيميل + باسورد + رمز مصادقة + كلمة مرور التطبيق",
+}
+
+
+def _to_iraq_dt(iso_value):
+    try:
+        dt = datetime.fromisoformat(str(iso_value))
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt + timedelta(hours=IRAQ_TZ_OFFSET_HOURS)
+
+
+def _ago_text(day_str: str, today_str: str) -> str:
+    try:
+        d = (datetime.strptime(today_str, "%Y-%m-%d") - datetime.strptime(day_str, "%Y-%m-%d")).days
+    except (TypeError, ValueError):
+        return "تاريخ غير معروف"
+    if d <= 0:
+        return "اليوم"
+    if d == 1:
+        return "قبل يوم"
+    if d == 2:
+        return "قبل يومين"
+    if d <= 10:
+        return f"قبل {d} أيام"
+    return f"قبل {d} يوماً"
+
+
+def _classify_ledger(entry: dict):
+    kind = str(entry.get("kind", ""))
+    note = str(entry.get("note", "") or "")
+    if kind == "credit":
+        if note.startswith("هدية يومية"):
+            return "gift"
+        if note.startswith("Granted by owner"):
+            return "grant"
+        if note.startswith("Compensation"):
+            return "comp"
+        if note.startswith("جائزة المسابقة") or note.startswith("جائزة مسابقة"):
+            return "contest"
+        if "API" in note:
+            return "api"
+        return "other_credit"
+    if kind in ("referral", "referral_reversal"):
+        return "referral"
+    if kind == "purchase":
+        return "purchase"
+    if kind == "crypto_withdraw":
+        return "withdraw"
+    if kind == "debit":
+        return "owner_deduct" if note.startswith("Deducted by owner") else "reject_debit"
+    return "other"
+
+
+def build_balance_trace(member_id: int) -> str:
+    ud = get_user(member_id)
+    today = get_iraq_date_str()
+    balance = clamp_money(ud.get("balance", 0.0))
+    hold = clamp_money(ud.get("hold_balance", 0.0))
+
+    # 1) الحسابات: مستلمة (في الرصيد) / معلّقة 24 ساعة / قيد الانتظار — حسب المستوى والنوع
+    released = {k: [0, 0.0, 0, 0] for k in _TIER_LABELS}   # عدد، مبلغ، قديم، جديد
+    holding = {k: [0, 0.0] for k in _TIER_LABELS}
+    for acc in ud.get("approved_accounts", []) or []:
+        if acc.get("rejected_at_24h"):
+            continue
+        amt = float(acc.get("released_amount") or acc.get("amount") or 0.0)
+        tier = _acc_tier(acc)
+        if acc.get("approved_with_leave") and not acc.get("leave_confirmed"):
+            holding[tier][0] += 1
+            holding[tier][1] += amt
+        else:
+            r = released[tier]
+            r[0] += 1
+            r[1] += amt
+            r[3 if acc.get("account_type") == "new" else 2] += 1
+    pending_by = {k: [0, 0.0] for k in _TIER_LABELS}
+    for req in ud.get("pending_requests", []) or []:
+        pending_by[_acc_tier(req)][0] += 1
+        pending_by[_acc_tier(req)][1] += float(req.get("amount", 0.0) or 0.0)
+
+    # 2) سجل الحركات (الدائم + آخر المعاملات) بدون تكرار
+    seen, ledger = set(), []
+    for src in (ud.get("balance_log") or [], ud.get("transactions") or []):
+        for e in src:
+            if not isinstance(e, dict):
+                continue
+            key = (e.get("at"), e.get("kind"), e.get("amount"), e.get("note"))
+            if key in seen:
+                continue
+            seen.add(key)
+            ledger.append(e)
+    buckets = {}
+    for e in ledger:
+        b = _classify_ledger(e)
+        try:
+            amt = float(e.get("amount", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        buckets.setdefault(b, []).append((e, amt))
+
+    def total(name, positive_only=False):
+        vals = [a for _, a in buckets.get(name, [])]
+        if positive_only:
+            vals = [a for a in vals if a > 0]
+        return round(sum(vals), 2)
+
+    def dated(name, limit=10):
+        rows = []
+        for e, amt in buckets.get(name, []):
+            dt = _to_iraq_dt(e.get("at"))
+            day = dt.strftime("%Y-%m-%d") if dt else ""
+            rows.append((day, amt))
+        rows.sort(reverse=True)
+        out = [f"      • {_ago_text(d, today)} ({d}) — ${a:.2f}" for d, a in rows[:limit]]
+        if len(rows) > limit:
+            out.append(f"      … و{len(rows) - limit} أقدم")
+        return out
+
+    # 3) الهدية اليومية: دمج السجل الجديد مع المعاملات القديمة بدون تكرار اليوم
+    gift_days = {}
+    for e, amt in buckets.get("gift", []):
+        dt = _to_iraq_dt(e.get("at"))
+        if dt:
+            gift_days[dt.strftime("%Y-%m-%d")] = amt
+    for h in ud.get("daily_gift_history") or []:
+        day = str(h.get("date") or "")
+        if day and day not in gift_days:
+            try:
+                gift_days[day] = float(h.get("amount", 0) or 0)
+            except (TypeError, ValueError):
+                pass
+    gift_sorted = sorted(gift_days.items(), reverse=True)
+    gift_total = round(sum(a for _, a in gift_sorted), 2)
+
+    sources_accounts = round(sum(v[1] for v in released.values()), 2)
+    ref_net = total("referral")
+    other_credit = total("other_credit")
+    sources_total = round(sources_accounts + gift_total + total("grant") + total("comp") + total("contest")
+                          + total("api") + ref_net + other_credit, 2)
+    spent_known = round(abs(total("purchase")) + abs(total("withdraw")) + abs(total("owner_deduct")), 2)
+    diff = round(balance - (sources_total - spent_known), 2)
+
+    name = next((r.get("user_name") for c in ("approved_accounts", "pending_requests", "rejected_requests")
+                 for r in ud.get(c, []) or [] if r.get("user_name")), "") or "غير معروف"
+    L = ["🧾 <b>تتبع رصيد العضو</b>",
+         f"👤 {tg_html_escape(name)} — <code>{member_id}</code>", "",
+         f"💵 <b>الرصيد الحالي:</b> <code>${balance:.2f}</code>"]
+    if hold > 0:
+        L.append(f"🔒 معلّق ({get_leave_hold_hours()} ساعة): <code>${hold:.2f}</code>")
+    L += ["", "📥 <b>من أين جاء الرصيد:</b>"]
+    for key, label in _TIER_LABELS.items():
+        n, amt, n_old, n_new = released[key]
+        if n:
+            extra = f" (قديم {n_old} / جديد {n_new})" if n_new else ""
+            L.append(f"{label}\n      ✅ <b>{n}</b> إيميل{extra} = <code>${amt:.2f}</code>")
+    if gift_sorted:
+        L.append(f"🎁 <b>هدية يومية:</b> {len(gift_sorted)} مرة = <code>${gift_total:.2f}</code>")
+        for day, amt in gift_sorted[:15]:
+            L.append(f"      • {_ago_text(day, today)} ({day}) — ${amt:.2f}")
+        if len(gift_sorted) > 15:
+            L.append(f"      … و{len(gift_sorted) - 15} أقدم")
+    simple = [("grant", "🎀 إهداء من المالك"), ("comp", "🩹 تعويض عن طلب مرفوض"),
+              ("contest", "🏆 جوائز المسابقات"), ("api", "🔌 مكافأة إضافة API"),
+              ("other_credit", "➕ إضافات أخرى")]
+    for name_key, label in simple:
+        items = buckets.get(name_key, [])
+        if items:
+            L.append(f"{label}: <b>{len(items)}</b> = <code>${total(name_key):.2f}</code>")
+            if name_key in ("grant", "comp"):
+                L += dated(name_key, 8)
+    ref_items = [x for x in buckets.get("referral", []) if x[1] > 0]
+    if ref_items:
+        L.append(f"👥 إحالات: <b>{len(ref_items)}</b> = <code>${ref_net:.2f}</code>")
+    if sources_total <= 0:
+        L.append("— لا توجد مصادر مسجّلة —")
+    L.append(f"\n📊 <b>مجموع المصادر:</b> <code>${sources_total:.2f}</code>")
+
+    spend_lines = []
+    for key, label in (("purchase", "🛒 مشتريات"), ("withdraw", "💸 سحب كريبتو"),
+                       ("owner_deduct", "➖ خصم من المالك")):
+        if buckets.get(key):
+            spend_lines.append(f"{label}: <b>{len(buckets[key])}</b> = <code>-${abs(total(key)):.2f}</code>")
+    if spend_lines:
+        L += ["", "📤 <b>ما صُرف/خُصم:</b>"] + spend_lines
+    if abs(diff) >= 0.01:
+        L += ["", f"⚖️ فرق غير مفسَّر: <code>{'+' if diff > 0 else '-'}${abs(diff):.2f}</code>\n"
+                  "<i>غالباً من معاملات قديمة لم تكن تُحفظ (السجل الكامل يبدأ من هذا التحديث).</i>"]
+    else:
+        L += ["", "✅ المصادر − المصروف = الرصيد الحالي"]
+
+    if any(h[0] for h in holding.values()) or any(p[0] for p in pending_by.values()):
+        L += ["", "⏳ <b>لم يدخل الرصيد بعد:</b>"]
+        for key, label in _TIER_LABELS.items():
+            if holding[key][0]:
+                L.append(f"🔒 {label}: <b>{holding[key][0]}</b> = ${holding[key][1]:.2f} (فترة {get_leave_hold_hours()} ساعة)")
+            if pending_by[key][0]:
+                L.append(f"🕓 {label}: <b>{pending_by[key][0]}</b> = ${pending_by[key][1]:.2f} (قيد المراجعة)")
+    try:
+        if is_admin(member_id):
+            rec = round(float(ud.get("admin_received_balance", 0.0) or 0), 2)
+            L += ["", f"🛠 رصيد مكافآت الإشراف (منفصل عن الرصيد أعلاه): <code>${rec:.2f}</code>"]
+    except Exception:
+        pass
+    return "\n".join(L)
+
+
+def _split_message(text: str, limit: int = 3900) -> list:
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > limit and cur:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        chunks.append(cur)
+    return chunks
+
+
+async def balance_trace_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    context.user_data["step"] = "balance_trace_input"
+    await query.edit_message_text(
+        "🧾 <b>تتبع رصيد عضو</b>\n\nأرسل معرف العضو الرقمي (ID) أو اليوزر مع @،\n"
+        "وسأعرض لك من أين جاء رصيده (كل مستوى بعدده، الهدايا اليومية بتواريخها، الإهداء، الإحالات...).\n\n"
+        "أو أرسل «إلغاء» للعودة.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_single("🔙 لوحة المالك", "owner_panel"))
+
+
+async def _send_balance_trace(message, member_id: int):
+    kb = kb_vertical([("🧾 تتبع رصيد عضو آخر", "balance_trace"),
+                      ("🔎 فحص العضو", "check_member"),
+                      ("🔙 لوحة المالك", "owner_panel")])
+    chunks = _split_message(build_balance_trace(member_id))
+    for i, chunk in enumerate(chunks):
+        await message.reply_text(chunk, parse_mode=ParseMode.HTML,
+                                 reply_markup=kb if i == len(chunks) - 1 else None)
+
+
+async def handle_balance_trace_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        return
+    text = (update.message.text or "").strip()
+    if text.casefold() in {"إلغاء", "الغاء", "cancel"}:
+        context.user_data.pop("step", None)
+        await update.message.reply_text("❌ تم الإلغاء.", reply_markup=kb_single("🔙 لوحة المالك", "owner_panel"))
+        return
+    member_id = resolve_member_id(text)
+    if member_id is None:
+        await update.message.reply_text("⚠️ لم يتم العثور على هذا العضو. أعد الإرسال أو اكتب «إلغاء».")
+        return
+    context.user_data.pop("step", None)
+    try:
+        await _send_balance_trace(update.message, member_id)
+    except Exception as exc:
+        logger.exception("balance trace failed")
+        await update.message.reply_text(f"⚠️ تعذر إنشاء التقرير: {exc}")
+
+
+async def balance_trace_for(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    try:
+        member_id = int(query.data.split(":")[1])
+    except (IndexError, ValueError):
+        return
+    try:
+        await _send_balance_trace(query.message, member_id)
+    except Exception as exc:
+        logger.exception("balance trace failed")
+        await query.message.reply_text(f"⚠️ تعذر إنشاء التقرير: {exc}")
+
+
 async def check_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if update.effective_user.id != OWNER_ID:
@@ -344,7 +639,8 @@ async def handle_member_check_input(update: Update, context: ContextTypes.DEFAUL
             message += f"\n🚨 <b>دين مستحق على الأدمن:</b> <code>${admin_balances['debt']:.2f}</code>"
     context.user_data.pop("step", None)
     await update.message.reply_text(message, parse_mode=ParseMode.HTML,
-                                    reply_markup=kb_vertical([("🔎 فحص عضو آخر", "check_member"),
+                                    reply_markup=kb_vertical([(f"🧾 تتبع رصيد هذا العضو", f"balance_trace_for:{member_id}"),
+                                                              ("🔎 فحص عضو آخر", "check_member"),
                                                               ("🔙 لوحة المالك", "owner_panel")]))
 
 
@@ -392,7 +688,7 @@ def _format_record_status(record_type: str, rec: dict) -> str:
         if rec.get("rejected_at_24h"):
             return "🔴 مرفوض بعد فحص 24 ساعة"
         if rec.get("approved_with_leave") and not rec.get("leave_confirmed"):
-            return "🟡 مقبول — رصيد معلّق (24 ساعة)"
+            return f"🟡 مقبول — رصيد معلّق ({get_leave_hold_hours()} ساعة)"
         if rec.get("approved_with_leave") and rec.get("leave_confirmed"):
             return "🟢 مقبول — تم تحويل الرصيد"
         return "🟢 مقبول"
@@ -788,6 +1084,8 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("💰 أسعار المستويات", "set_tier_prices"),
         ("💱 أسعار ماستر/آسيا/أثير", "master_rate_settings"),
         ("🛒 حدود السحب", "withdraw_settings"),
+        ("🔌 تشغيل/إيقاف طرق السحب", "wd_methods"),
+        ("⏳ مدة حجز الحسابات", "hold_hours_settings"),
         ("🎁 إعدادات الهدية اليومية", "daily_gift_settings"),
         ("📋 الطلبات", "approval_requests"),
         ("🔍 البحث عن طلب", "search_orders_menu"),
@@ -800,6 +1098,7 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("📊 جميع الحسابات المقبولة", "all_accounts_section"),
         ("📈 إحصائيات المستخدمين", "owner_stats"),
         ("🔎 فحص عضو", "check_member"),
+        ("🧾 تتبع رصيد عضو", "balance_trace"),
         ("🔍 فحص إيميل", "check_email_by_address"),
         ("🔐 فحص IMAP", "imap_check_menu"),
         ("🔗 نظام الإحالة", "referral_settings"),
@@ -821,6 +1120,113 @@ async def toggle_maintenance(update: Update, context: ContextTypes.DEFAULT_TYPE)
     config["maintenance_mode"] = not bool(config.get("maintenance_mode", False))
     save_config(config)
     await owner_panel(update, context)
+
+
+# ==================== ACCOUNT HOLD DURATION ====================
+async def hold_hours_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    context.user_data.pop("mode", None)
+    hours = get_leave_hold_hours()
+    await query.edit_message_text(
+        "⏳ <b>مدة حجز الحسابات</b>\n\n"
+        f"المدة الحالية: <code>{hours}</code> ساعة\n\n"
+        "هي المدة التي يُحجز فيها الحساب بعد قبوله، ثم يُفحص ويُقبل نهائياً.\n"
+        "التغيير يسري على الحسابات التي تُقبل بعد الآن فقط، أما الحسابات المحجوزة حالياً فتبقى بمدتها.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_vertical([
+            ("✏️ تغيير المدة", "hold_hours_edit"),
+            ("⏩ تطبيقها على الحسابات المحجوزة حالياً", "hold_hours_apply"),
+            ("🔙 إعدادات المالك", "owner_panel"),
+        ]))
+
+
+async def hold_hours_edit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    context.user_data["mode"] = "hold_hours_input"
+    await query.edit_message_text(
+        f"⏳ <b>تغيير مدة الحجز</b>\n\nالمدة الحالية: <code>{get_leave_hold_hours()}</code> ساعة\n\n"
+        "أرسل عدد الساعات الجديد (من 1 إلى 720)، مثلاً: <code>48</code>\n\n<i>أو 'إلغاء'</i>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_single("🔙 إلغاء", "hold_hours_settings"))
+
+
+async def handle_hold_hours_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        context.user_data.pop("mode", None)
+        return
+    text = (update.message.text or "").strip()
+    if text.casefold() in {"إلغاء", "الغاء", "cancel", "отмена"}:
+        context.user_data.pop("mode", None)
+        await update.message.reply_text("❌ تم الإلغاء.",
+                                        reply_markup=kb_single("🔙 مدة الحجز", "hold_hours_settings"))
+        return
+    try:
+        hours = int(float(text))
+        if not 1 <= hours <= 720:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text("⚠️ أرسل رقماً صحيحاً من 1 إلى 720.")
+        return
+    config = load_config()
+    config["leave_hold_hours"] = hours
+    save_config(config)
+    context.user_data.pop("mode", None)
+    await update.message.reply_text(
+        f"✅ تم تغيير مدة حجز الحسابات إلى <code>{hours}</code> ساعة.\n"
+        "تسري على الحسابات التي تُقبل من الآن.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_single("🔙 مدة الحجز", "hold_hours_settings"))
+
+
+# ==================== WITHDRAW METHODS ON/OFF ====================
+async def withdraw_methods_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """شاشة المالك: إيقاف/إرجاع Binance Pay وماستر/آسيا/أثير."""
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    buttons = []
+    lines = ["🔌 <b>تشغيل/إيقاف طرق السحب</b>", "",
+             "اضغط على الطريقة لإيقافها أو إرجاعها:", ""]
+    binance = CRYPTO_WITHDRAWALS.get("binance")
+    if binance:
+        off = is_withdraw_method_disabled("crypto", "binance")
+        state = "⛔ متوقف" if off else "✅ يعمل"
+        lines.append(f"{binance['emoji']} {binance['name']}: {state}")
+        buttons.append((f"{binance['emoji']} {binance['name']} — {'إرجاع' if off else 'إيقاف'}",
+                        "wd_toggle:crypto:binance"))
+    off = is_withdraw_method_disabled("master", "all")
+    state = "⛔ متوقف" if off else "✅ يعمل"
+    lines.append(f"🎖️ ماستر وأرصدة: {state}")
+    buttons.append((f"🎖️ ماستر — {'إرجاع' if off else 'إيقاف'}", "wd_toggle:master:all"))
+    buttons.append(("🔙 إعدادات المالك", "owner_panel"))
+    await query.edit_message_text("\n".join(lines), parse_mode=ParseMode.HTML,
+                                  reply_markup=kb_vertical(buttons))
+
+
+async def toggle_withdraw_method(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    try:
+        _, kind, key = (query.data or "").split(":", 2)
+    except ValueError:
+        await query.answer("⚠️", show_alert=True)
+        return
+    valid = (kind == "crypto" and key in CRYPTO_WITHDRAWALS) or \
+            (kind == "master" and key == "all")
+    if not valid:
+        await query.answer("⚠️", show_alert=True)
+        return
+    set_withdraw_method_disabled(kind, key, not is_withdraw_method_disabled(kind, key))
+    await withdraw_methods_settings(update, context)
 
 
 # ==================== MASTER RATE SETTINGS ====================
@@ -1080,10 +1486,107 @@ async def daily_gift_settings(update: Update, context: ContextTypes.DEFAULT_TYPE
         (toggle_label, "daily_gift_toggle"),
         ("📧 تعديل عدد الإيميلات المطلوبة", "daily_gift_set_emails"),
         ("💰 تعديل المكافأة", "daily_gift_set_reward"),
+        ("📊 إحصائية الهدية اليومية", "daily_gift_stats"),
         ("🔙 إعدادات المالك", "owner_panel"),
     ]
     await query.edit_message_text(_daily_gift_settings_text(), parse_mode=ParseMode.MARKDOWN,
                                   reply_markup=kb_vertical(buttons))
+
+
+# ==================== DAILY GIFT STATS ====================
+def _gift_user_label(uid, ud: dict) -> str:
+    name = username = ""
+    for coll in ("approved_accounts", "pending_requests", "rejected_requests"):
+        for rec in ud.get(coll, []) or []:
+            name = name or str(rec.get("user_name") or "")
+            username = username or str(rec.get("user_username") or "")
+        if name and username:
+            break
+    label = f"<code>{uid}</code>"
+    if name:
+        label += f" {tg_html_escape(name[:24])}"
+    if username and username.lower() not in ("none", "unknown"):
+        label += f" @{tg_html_escape(username.lstrip('@'))}"
+    return label
+
+
+def collect_daily_gift_stats() -> dict:
+    """يجمع من كل المستخدمين: من استلم هدية اليوم، ومن هو في طريقه إليها، وإجمالي كل الأيام."""
+    gift = get_daily_gift_config()
+    today = get_iraq_date_str()
+    stats = {"gift": gift, "today": today, "claimed": [], "progress": [],
+             "all_time_count": 0, "all_time_amount": 0.0, "days": {}}
+    for uid, ud in load_json_readonly(USERS_DB).items():
+        if not isinstance(ud, dict):
+            continue
+        for h in ud.get("daily_gift_history") or []:
+            try:
+                amt = float(h.get("amount", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            stats["all_time_count"] += 1
+            stats["all_time_amount"] += amt
+            day = stats["days"].setdefault(str(h.get("date")), [0, 0.0])
+            day[0] += 1
+            day[1] += amt
+        pr = ud.get("daily_gift_progress") or {}
+        if not isinstance(pr, dict) or pr.get("date") != today:
+            continue
+        count = int(pr.get("count", 0) or 0)
+        if pr.get("claimed"):
+            try:
+                amt = float(pr.get("claimed_amount") or gift["reward"])
+            except (TypeError, ValueError):
+                amt = gift["reward"]
+            stats["claimed"].append((str(pr.get("claimed_at") or ""), uid, ud, amt))
+        elif count > 0:
+            stats["progress"].append((count, uid, ud))
+    stats["claimed"].sort(key=lambda x: x[0], reverse=True)
+    stats["progress"].sort(key=lambda x: x[0], reverse=True)
+    return stats
+
+
+async def daily_gift_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    try:
+        st = collect_daily_gift_stats()
+        gift = st["gift"]
+        required = gift["emails_required"]
+        paid_today = sum(c[3] for c in st["claimed"])
+        lines = ["📊 <b>إحصائية الهدية اليومية</b>",
+                 f"📅 اليوم (توقيت العراق): <code>{st['today']}</code>",
+                 f"📌 الحالة: {'🟢 مفعلة' if gift['enabled'] else '🔴 معطلة'}"
+                 f" — المطلوب <b>{required}</b> إيميل، المكافأة <b>${gift['reward']:.2f}</b>",
+                 "",
+                 f"🎁 <b>استلموا هدية اليوم:</b> {len(st['claimed'])} عضو (إجمالي ${paid_today:.2f})"]
+        limit = 25
+        for _, uid, ud, amt in st["claimed"][:limit]:
+            lines.append(f"  ✅ {_gift_user_label(uid, ud)} — ${amt:.2f}")
+        if len(st["claimed"]) > limit:
+            lines.append(f"  … و{len(st['claimed']) - limit} آخرين")
+        lines += ["", f"⏳ <b>في الطريق للهدية (لم يكملوا بعد):</b> {len(st['progress'])} عضو"]
+        for count, uid, ud in st["progress"][:limit]:
+            left = max(0, required - count)
+            lines.append(f"  🔸 {_gift_user_label(uid, ud)} — {count}/{required} (باقي {left})")
+        if len(st["progress"]) > limit:
+            lines.append(f"  … و{len(st['progress']) - limit} آخرين")
+        lines += ["", f"📈 <b>الإجمالي منذ تفعيل السجل:</b> {st['all_time_count']} هدية — ${st['all_time_amount']:.2f}"]
+        recent = sorted(st["days"].items(), reverse=True)[:7]
+        for day, (n, amt) in recent:
+            lines.append(f"  • {day}: {n} هدية (${amt:.2f})")
+        text = "\n".join(lines)
+        if len(text) > 4000:
+            text = text[:3990] + "\n…"
+        buttons = [("🔄 تحديث", "daily_gift_stats"), ("🔙 إعدادات الهدية", "daily_gift_settings")]
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=kb_vertical(buttons))
+    except Exception as exc:
+        if "not modified" in str(exc).lower():
+            return
+        logger.exception("daily_gift_stats failed")
+        await query.message.reply_text(f"⚠️ تعذر عرض الإحصائية: {exc}")
 
 
 async def daily_gift_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1248,6 +1751,11 @@ def _format_api_key(api_key):
     return f"{api_key[:6]}...{api_key[-6:]}"
 
 
+def _count_non_exhausted(apis) -> int:
+    """يحسب فقط الـ APIs غير المستنفدة (النشطة)."""
+    return sum(1 for a in apis if a.get("status") == "active")
+
+
 def _apis_menu_text() -> str:
     apis = get_api_list()
     active = [a for a in apis if a.get("status") == "active"]
@@ -1255,7 +1763,8 @@ def _apis_menu_text() -> str:
     invalid = [a for a in apis if a.get("status") == "invalid"]
     total_remaining = sum(max(0, int(a.get("limit", 0)) - int(a.get("used", 0))) for a in active)
     lines = ["🔑 *إدارة APIs*", ""]
-    lines.append(f"📊 *الإجمالي:* `{len(apis)}` / `{MAX_APIS_TOTAL}`")
+    lines.append(f"📊 *الإجمالي:* `{len(apis)}`")
+    lines.append(f"🎯 *غير المستنفدة:* `{len(active)}` / `{MAX_APIS_TOTAL}`")
     lines.append(f"🟢 *نشطة:* `{len(active)}`")
     lines.append(f"🟡 *مستنفدة:* `{len(exhausted)}`")
     lines.append(f"🔴 *معطلة:* `{len(invalid)}`")
@@ -1283,10 +1792,10 @@ async def apis_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     apis = get_api_list()
     buttons = []
-    if len(apis) < MAX_APIS_TOTAL:
+    if _count_non_exhausted(apis) < MAX_APIS_TOTAL:
         buttons.append(("➕ إضافة API جديد", "api_add_start"))
     else:
-        buttons.append(("⚠️ العدد وصل للحد الأقصى (30)", "noop"))
+        buttons.append(("⚠️ العدد وصل للحد الأقصى (3000)", "noop"))
     if apis:
         buttons.append((f"📋 عرض تفاصيل {len(apis)} API", "apis_list_details"))
     if actor.id == OWNER_ID:
@@ -1418,7 +1927,7 @@ async def api_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("🚫", show_alert=True)
         return
     apis = get_api_list()
-    if len(apis) >= MAX_APIS_TOTAL:
+    if _count_non_exhausted(apis) >= MAX_APIS_TOTAL:
         await query.answer("⚠️ العدد وصل للحد الأقصى.", show_alert=True)
         return
     if actor.id != OWNER_ID:
@@ -1701,11 +2210,11 @@ async def owner_recomplete_rejected(update: Update, context: ContextTypes.DEFAUL
     token = account_callback_token(new_request.get("email", ""))
     try:
         if actor_id == OWNER_ID:
-            query.data = f"pending_detail:{target_uid}:{token}"
+            set_query_data(query, f"pending_detail:{target_uid}:{token}")
             from telegram_bot.approvals import pending_detail
             await pending_detail(update, context)
         else:
-            query.data = f"admin_request_detail:{target_uid}:{token}"
+            set_query_data(query, f"admin_request_detail:{target_uid}:{token}")
             from telegram_bot.approvals import admin_request_detail
             await admin_request_detail(update, context)
     except Exception:
@@ -2001,6 +2510,8 @@ async def admin_management(update: Update, context: ContextTypes.DEFAULT_TYPE):
     buttons = [
         ("➕ إضافة أدمن", "add_admin"),
         ("🗑️ مسح أدمن", "remove_admin_menu"),
+        ("📮 شرط بريد الاسترداد", "recovery_admins_menu"),
+        ("🔐 صلاحية تعديل المصادقة والسعر", "totp_editors_menu"),
         ("🔙 إعدادات المالك", "owner_panel"),
     ]
     current = "\n".join(f"• `{a}`" for a in sorted(admins)) if admins else "_لا يوجد أدمن حالياً_"

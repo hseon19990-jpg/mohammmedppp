@@ -277,7 +277,9 @@ VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
 BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 
 PAGE_SIZE = 8
-LEAVE_HOLD_SECONDS = 24 * 60 * 60
+LEAVE_HOLD_LEGACY_SECONDS = 24 * 60 * 60   # الحسابات القديمة المسجلة بدون hold_seconds
+DEFAULT_LEAVE_HOLD_HOURS = 48               # الافتراضي (يغيّره المالك من الإعدادات)
+LEAVE_HOLD_SECONDS = DEFAULT_LEAVE_HOLD_HOURS * 60 * 60
 LEAVE_HOLD_48H_SECONDS = 48 * 60 * 60
 IMAP_RATE_LIMIT_SECONDS = 60
 AUTO_VERIFY_ENABLED = True
@@ -287,7 +289,7 @@ BAN_THRESHOLD = 3
 BAN_FIRST_DURATION_HOURS = 24
 BAN_WEEKLY_DURATION_HOURS = 24 * 7
 
-MAX_APIS_TOTAL = 30
+MAX_APIS_TOTAL = 3000  # الحد الأقصى للـ APIs غير المستنفذة (النشطة فقط)
 MAX_APIS_PER_DAY_PER_ADMIN = 3
 API_ADD_BONUS = 0.05
 API_WARNING_THRESHOLD = 50
@@ -799,6 +801,14 @@ async def process_daily_gift_after_approval(context: ContextTypes.DEFAULT_TYPE, 
             add_transaction(user_data, "credit", gift["reward"],
                             f"هدية يومية ({gift['emails_required']} إيميلات)")
             progress["claimed"] = True
+            progress["claimed_at"] = datetime.now(timezone.utc).isoformat()
+            progress["claimed_amount"] = float(gift["reward"])
+            history = user_data.get("daily_gift_history")
+            if not isinstance(history, list):
+                history = []
+            history.append({"date": progress.get("date"), "amount": float(gift["reward"]),
+                            "at": progress["claimed_at"]})
+            user_data["daily_gift_history"] = history[-400:]
             awarded = True
         user_data["daily_gift_progress"] = progress
         save_user(user_id, user_data)
@@ -1098,10 +1108,14 @@ DEFAULT_USER_FIELDS = {
 }
 
 
-def get_user(user_id: int) -> dict:
-    users = load_json_readonly(USERS_DB)
-    # نسخة عميقة لهذا المستخدم فقط (رخيصة) حتى لا يتلوّث الكاش عند التعديل
-    raw = copy.deepcopy(users.get(str(user_id), {}))
+class _TrackedUser(dict):
+    """نسخة المستخدم التي يعدّلها المعالج. تتذكر الحالة التي قُرئت منها (_base) لنكشف
+    أي تغيير حدث على الملف أثناء انتظار المعالج (فحص IMAP مثلاً) وندمجه بدل أن نمحوه."""
+    __slots__ = ("_base",)
+
+
+def _build_user(raw_user: dict) -> dict:
+    raw = copy.deepcopy(raw_user or {})
     merged = {**copy.deepcopy(DEFAULT_USER_FIELDS), **raw}
     # حقول لا يمكن أن تكون سالبة
     merged["balance"] = clamp_money(merged.get("balance"))
@@ -1124,6 +1138,129 @@ def get_user(user_id: int) -> dict:
     return decrypt_user_data(merged)
 
 
+def get_user(user_id: int) -> dict:
+    users = load_json_readonly(USERS_DB)
+    # المرجع الأصلي من الكاش (لا يُعدَّل أبداً) نحتفظ به كأساس لكشف التعارض عند الحفظ
+    stored_ref = users.get(str(user_id))
+    result = _TrackedUser(_build_user(stored_ref or {}))
+    result._base = stored_ref
+    return result
+
+
+_MERGE_NUM_FIELDS = ("balance", "pending_balance", "hold_balance", "total_credited_balance",
+                     "spent_balance", "referral_earnings", "admin_pending_balance",
+                     "admin_received_balance", "total_approved_emails")
+_MERGE_LIST_FIELDS = ("pending_requests", "approved_accounts", "rejected_requests")
+_MERGE_APPEND_FIELDS = ("transactions", "balance_log")
+VANISHED_JOURNAL = DATA_DIR / "vanished_emails.jsonl"
+
+
+def _canon(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _rec_key(rec: Any) -> str:
+    return normalize_email(rec.get("email", "")) if isinstance(rec, dict) else ""
+
+
+def _merge_user_conflict(fresh: dict, mine: dict, base: dict) -> dict:
+    """دمج ثلاثي: fresh = ما هو محفوظ الآن، mine = ما يريد المعالج حفظه، base = ما قرأه المعالج أولاً.
+    ما غيّره المعالج يُطبَّق، وما غيّره غيره أثناء انتظاره يُحفظ (لا يضيع إيميل ولا رصيد)."""
+    out = dict(mine)
+    # 1) الأرصدة والعدادات: نطبّق فرق المعالج على القيمة الحالية
+    for f in _MERGE_NUM_FIELDS:
+        if f not in mine and f not in fresh:
+            continue
+        try:
+            b = float(base.get(f) or 0)
+            m = float(mine.get(f) or 0)
+            fr = float(fresh.get(f) or 0)
+        except (TypeError, ValueError):
+            continue
+        if m == b:
+            res = fr
+        elif fr == b:
+            res = m
+        else:
+            res = fr + (m - b)
+        ints = all(isinstance(x, int) and not isinstance(x, bool)
+                   for x in (base.get(f, 0), mine.get(f, 0), fresh.get(f, 0)))
+        out[f] = int(round(res)) if ints else round(res, 6)
+    # 2) القوائم المفتاحها الإيميل
+    base_keys, fresh_maps = {}, {}
+    for L in _MERGE_LIST_FIELDS:
+        base_keys[L] = {_rec_key(r): _canon(r) for r in (base.get(L) or []) if _rec_key(r)}
+        fresh_maps[L] = {_rec_key(r): r for r in (fresh.get(L) or []) if _rec_key(r)}
+    for L in _MERGE_LIST_FIELDS:
+        kept = []
+        for rec in (mine.get(L) or []):
+            k = _rec_key(rec)
+            if k and k in base_keys[L] and _canon(rec) == base_keys[L][k]:
+                if k not in fresh_maps[L]:
+                    continue                      # غيره أزاله/نقله (قَبِله مشرف مثلاً) والمعالج لم يلمسه
+                if _canon(fresh_maps[L][k]) != base_keys[L][k]:
+                    kept.append(fresh_maps[L][k])  # غيره عدّله والمعالج لم يلمسه
+                    continue
+            kept.append(rec)
+        out[L] = kept
+    present = {_rec_key(r) for L in _MERGE_LIST_FIELDS for r in out[L] if _rec_key(r)}
+    for L in _MERGE_LIST_FIELDS:
+        for k, rec in fresh_maps[L].items():
+            if k not in base_keys[L] and k not in present:
+                out[L].append(rec)                 # إيميل أُضيف أثناء الانتظار (طلب جديد من العضو مثلاً)
+                present.add(k)
+    # 3) سجلات تُضاف فقط
+    for f in _MERGE_APPEND_FIELDS:
+        fl, ml, bl = fresh.get(f), mine.get(f), base.get(f)
+        if isinstance(fl, list) and isinstance(ml, list):
+            seen = {_canon(x) for x in (bl or [])}
+            out[f] = list(fl) + [x for x in ml if _canon(x) not in seen]
+    # 4) بقية الحقول: ما غيّره غيرنا ولم نلمسه نأخذه
+    for f, mv in mine.items():
+        if f in _MERGE_NUM_FIELDS or f in _MERGE_LIST_FIELDS or f in _MERGE_APPEND_FIELDS:
+            continue
+        if f == "created_at":
+            if fresh.get("created_at"):
+                out[f] = fresh["created_at"]
+            continue
+        if f in fresh and _canon(mv) == _canon(base.get(f)) and _canon(fresh[f]) != _canon(base.get(f)):
+            out[f] = fresh[f]
+    for f, fv in fresh.items():
+        if f not in mine and f not in base:
+            out[f] = fv
+    return out
+
+
+def _email_keys(user_raw: Optional[dict]) -> Dict[str, Tuple[str, dict]]:
+    keys: Dict[str, Tuple[str, dict]] = {}
+    if not isinstance(user_raw, dict):
+        return keys
+    for L in _MERGE_LIST_FIELDS:
+        for rec in (user_raw.get(L) or []):
+            k = _rec_key(rec)
+            if k and k not in keys:
+                keys[k] = (L, rec)
+    return keys
+
+
+def _journal_vanished(user_id: int, before: Optional[dict], after: dict):
+    """أي إيميل اختفى بالكامل من حساب عضو عند الحفظ يُسجَّل (بسجله الكامل) لنستطيع استرجاعه."""
+    try:
+        old_keys, new_keys = _email_keys(before), _email_keys(after)
+        gone = [k for k in old_keys if k not in new_keys]
+        if not gone:
+            return
+        with VANISHED_JOURNAL.open("a", encoding="utf-8") as fh:
+            for k in gone:
+                L, rec = old_keys[k]
+                fh.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "user_id": int(user_id),
+                                     "list": L, "email": rec.get("email", ""), "record": rec},
+                                    ensure_ascii=False) + "\n")
+        logger.warning("save_user: %s email(s) vanished from user %s (journaled)", len(gone), user_id)
+    except Exception:
+        logger.exception("vanished-email journal failed")
+
+
 def save_user(user_id: int, user_data: dict):
     users = load_json(USERS_DB)
     for field_name in ("balance", "pending_balance", "hold_balance",
@@ -1139,17 +1276,51 @@ def save_user(user_id: int, user_data: dict):
                 user_data[field_name] = 0.0
     if isinstance(user_data.get("transactions"), list) and len(user_data["transactions"]) > 200:
         user_data["transactions"] = user_data["transactions"][-200:]
-    users[str(user_id)] = encrypt_user_data(user_data)
+    stored = users.get(str(user_id))
+    base = getattr(user_data, "_base", None)
+    # ⚠️ تعارض: تغيّر ملف هذا العضو بعد أن قرأه المعالج (انتظر فحص IMAP أو غيره) → ندمج ولا نمحو
+    if base is not None and stored is not None and stored != base:
+        try:
+            merged = _merge_user_conflict(_build_user(stored), dict(user_data), _build_user(base))
+            logger.warning("save_user: concurrent change detected for user %s - merged instead of overwriting", user_id)
+            user_data.clear()
+            user_data.update(merged)
+            for field_name in ("balance", "pending_balance", "hold_balance",
+                               "total_credited_balance", "spent_balance", "referral_earnings"):
+                if field_name in user_data:
+                    user_data[field_name] = clamp_money(user_data[field_name])
+        except Exception:
+            logger.exception("save_user: merge failed for user %s - falling back to plain save", user_id)
+    final = encrypt_user_data(user_data)
+    _journal_vanished(user_id, stored, final)
+    users[str(user_id)] = final
     save_json(USERS_DB, users)
+    if isinstance(user_data, _TrackedUser):
+        try:
+            user_data._base = json.loads(json.dumps(final, ensure_ascii=False))
+        except Exception:
+            user_data._base = None
     _LANG_CACHE.pop(user_id, None)
 
 
+_BALANCE_LOG_SKIP = {"hold", "release", "approved_rejection"}
+
+
 def add_transaction(user_data: dict, kind: str, amount: float, note: str = "", email: str = ""):
-    user_data.setdefault("transactions", []).append({
+    entry = {
         "kind": kind, "amount": round(float(amount), 2),
         "note": note[:200], "email": email,
         "at": datetime.now(timezone.utc).isoformat(),
-    })
+    }
+    user_data.setdefault("transactions", []).append(entry)
+    # سجل دائم (لا يُقصّ عند 200) لحركات الرصيد غير المرتبطة بالحسابات: هدايا، إهداء، مسابقات، سحب...
+    # يعتمد عليه "تتبع الرصيد" ليعرض مصدر الرصيد كاملاً حتى للأعضاء كثيري المعاملات.
+    if kind not in _BALANCE_LOG_SKIP and not str(kind).startswith("admin_bonus"):
+        log = user_data.get("balance_log")
+        if not isinstance(log, list):
+            log = []
+        log.append(dict(entry))
+        user_data["balance_log"] = log[-1500:]
 
 
 # ==================== ADMIN PENALTY (NEW) ====================
@@ -1379,9 +1550,12 @@ def t(user_id: int, key: str, **kwargs) -> str:
         or key
     )
     try:
-        return text.format(**kwargs)
+        text = text.format(**kwargs)
     except (KeyError, IndexError):
-        return text
+        pass
+    if "§H§" in text:
+        text = text.replace("§H§", str(get_leave_hold_hours()))
+    return text
 
 
 # ==================== AUTO-BAN HELPERS ====================
@@ -1855,7 +2029,7 @@ def member_menu_keyboard(buttons: List[Union[tuple, list]]) -> InlineKeyboardMar
 
 
 def clear_edit_state(context: ContextTypes.DEFAULT_TYPE):
-    for key in ("step", "editing_email", "editing_field", "editing_uid", "editing_index"):
+    for key in ("step", "editing_email", "editing_field", "editing_uid", "editing_index", "editing_token"):
         context.user_data.pop(key, None)
 
 
@@ -2061,7 +2235,7 @@ def find_pending_request(user_data: dict, token: str) -> Optional[Tuple[int, dic
     for index, request in enumerate(pending):
         if account_callback_token(request.get("email", "")) == token:
             return index, request
-    if token.isdigit():
+    if token.isdigit() and len(token) <= 4:   # توكن الهاش 12 خانة؛ لا نحوّل هاشاً كله أرقام إلى رقم طلب
         index = int(token)
         if 0 <= index < len(pending):
             return index, pending[index]
@@ -2075,7 +2249,7 @@ def find_approved_account(user_data: dict, token: str) -> Optional[Tuple[int, di
     for index, account in enumerate(accounts):
         if account_callback_token(account.get("email", "")) == token:
             return index, account
-    if token.isdigit():
+    if token.isdigit() and len(token) <= 4:
         index = int(token)
         if 0 <= index < len(accounts):
             return index, accounts[index]
@@ -2923,9 +3097,53 @@ CRYPTO_WITHDRAWALS: Dict[str, Dict[str, Any]] = {
 }
 
 
+# ---- تشغيل/إيقاف طرق السحب (يتحكم بها المالك) ----
+# تُخزَّن في config["disabled_withdraw_methods"] كقائمة نصوص: "crypto:binance" أو "master:master".
+def get_leave_hold_hours() -> int:
+    """مدة حجز الحسابات (بالساعات) قبل القبول النهائي، يغيّرها المالك. الافتراضي 48."""
+    try:
+        hours = int(load_config().get("leave_hold_hours", DEFAULT_LEAVE_HOLD_HOURS))
+    except Exception:
+        hours = DEFAULT_LEAVE_HOLD_HOURS
+    return hours if 1 <= hours <= 720 else DEFAULT_LEAVE_HOLD_HOURS
+
+
+def get_leave_hold_seconds() -> int:
+    return get_leave_hold_hours() * 3600
+
+
+def is_withdraw_method_disabled(kind: str, key: str) -> bool:
+    try:
+        disabled = load_config().get("disabled_withdraw_methods", []) or []
+    except Exception:
+        disabled = []
+    if kind == "master":
+        key = "all"  # مفتاح واحد يتحكم بقسم «ماستر وأرصدة» كاملاً
+    return f"{kind}:{key}" in disabled
+
+
+def set_withdraw_method_disabled(kind: str, key: str, disabled: bool) -> None:
+    config = load_config()
+    items = [x for x in (config.get("disabled_withdraw_methods", []) or []) if isinstance(x, str)]
+    if kind == "master":
+        key = "all"
+    tag = f"{kind}:{key}"
+    if disabled and tag not in items:
+        items.append(tag)
+    if not disabled:
+        items = [x for x in items if x != tag]
+    config["disabled_withdraw_methods"] = items
+    save_config(config)
+
+
+def get_active_crypto_withdrawals() -> Dict[str, Dict[str, Any]]:
+    return {k: v for k, v in CRYPTO_WITHDRAWALS.items()
+            if not is_withdraw_method_disabled("crypto", k)}
+
+
 def crypto_menu_keyboard() -> InlineKeyboardMarkup:
     rows = []
-    for key, info in CRYPTO_WITHDRAWALS.items():
+    for key, info in get_active_crypto_withdrawals().items():
         label = f"{info['emoji']} {info['name']} | حد ${info['min']:.2f} | عمولة ${info['fee']:.2f}"
         rows.append([InlineKeyboardButton(label[:64], callback_data=f"crypto_pick:{key}")])
     rows.append([InlineKeyboardButton("🔙 قسم السحب", callback_data="withdraw_store")])
@@ -2963,6 +3181,53 @@ def get_master_balance_config() -> Dict[str, Dict[str, Any]]:
             "price": round(1.0 / rate, 8),  # سعر الوحدة بالدولار
         }
     return result
+
+
+IMAP_REALERT_SECONDS = 3 * 3600      # تكرار تنبيه المشرفين إن لم يُراجَع الحساب بعد انتهاء المدة
+IMAP_PREALERT_SECONDS = 5 * 60       # تنبيه قبل موعد التسليم بخمس دقائق
+
+
+async def notify_admins_imap_review(context, target_uid: int, email: str, mode: str, hours: int = 0):
+    """تنبيه المشرفين (غير المجمّدين) بحساب IMAP يحتاج فحصاً وإكمالاً. mode: soon | overdue."""
+    try:
+        frozen = {str(x) for x in (load_config().get("frozen_admins") or [])}
+    except Exception:
+        frozen = set()
+    if mode == "soon":
+        title = "🔔 <b>حساب IMAP سيُسلَّم للعضو خلال 5 دقائق</b>"
+        note = "⚡ أيها المشرفون، افحصوه الآن وأكملوه (قبول أو رفض)."
+    else:
+        title = f"🔔 <b>انتهت {hours} ساعة على حساب IMAP ولم يُراجَع</b>"
+        note = "⚡ يجب عليكم إكمال هذا الإيميل والتحقق منه، وبعد قبوله يُسلَّم للعضو."
+    markup = kb_single("📂 فتح الحساب وفحصه",
+                       f"imap_rv:{target_uid}:{account_callback_token(email)}")
+    for admin_id in load_admins():
+        if admin_id == OWNER_ID or str(admin_id) in frozen or "all" in frozen:
+            continue
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id,
+                text=f"{title}\n\n📧 <code>{tg_html_escape(email)}</code>\n\n{note}",
+                parse_mode=ParseMode.HTML, reply_markup=markup)
+        except Exception:
+            pass
+
+
+def get_active_master_balance_config() -> Dict[str, Dict[str, Any]]:
+    """نفس get_master_balance_config لكن بدون العناصر التي أوقفها المالك."""
+    return {k: v for k, v in get_master_balance_config().items()
+            if not is_withdraw_method_disabled("master", k)}
+
+
+def set_query_data(query, value: str) -> None:
+    """يغيّر callback_data لكائن CallbackQuery.
+    في python-telegram-bot 20.x الكائنات غير قابلة للتعديل (query.data = ... يرمي AttributeError)،
+    وكان هذا يوقف المعالج بعد أن ينقل الإيميل من المرفوضة إلى الطلبات، فيظهر للمشرف عند الضغط
+    مرة ثانية «الطلب غير موجود أو تمت معالجته»."""
+    try:
+        query.data = value
+    except AttributeError:
+        object.__setattr__(query, "data", value)
 
 
 __all__ = [name for name in globals() if not name.startswith("__")]
