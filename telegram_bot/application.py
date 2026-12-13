@@ -21,6 +21,28 @@ _WATCHDOG_FAILS = {"n": 0}
 _WATCHDOG_MAX_FAILS = 5  # x 60s = ~5 minutes without reaching Telegram -> restart
 
 
+def _wait_for_telegram():
+    """Block at startup until api.telegram.org answers getMe (instead of crashing)."""
+    import time as _t, json as _j
+    import urllib.request as _ur, urllib.error as _ue
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getMe"
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            with _ur.urlopen(url, timeout=15) as r:
+                if _j.loads(r.read().decode()).get("ok"):
+                    _wd_logger.info("Telegram reachable (attempt %s).", attempt)
+                    return
+        except _ue.HTTPError as exc:
+            if exc.code in (401, 404):
+                raise SystemExit("❌ BOT_TOKEN غير صالح (Unauthorized). حدّث التوكن في Railway.")
+            _wd_logger.warning("Telegram getMe HTTP %s (attempt %s)", exc.code, attempt)
+        except Exception as exc:
+            _wd_logger.warning("Telegram unreachable (attempt %s): %r", attempt, exc)
+        _t.sleep(min(30, 3 + attempt * 2))
+
+
 async def _global_error_handler(update, context):
     err = context.error
     if "Message is not modified" in str(err):
@@ -1019,6 +1041,7 @@ def main():
         raise SystemExit("❌ BOT_TOKEN غير مضبوط.")
     if not OWNER_ID:
         logger.warning("⚠️ OWNER_TELEGRAM_ID = 0")
+    _wait_for_telegram()
     app = (Application.builder()
            .token(BOT_TOKEN)
            .request(_HTTPXRequest(connection_pool_size=32, connect_timeout=10,
