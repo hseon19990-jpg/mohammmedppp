@@ -25,7 +25,8 @@ def _wait_for_telegram():
     """Block at startup until api.telegram.org answers getMe (instead of crashing)."""
     import time as _t, json as _j
     import urllib.request as _ur, urllib.error as _ue
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getMe"
+    base = _os.environ.get("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/")
+    url = f"{base}/bot{BOT_TOKEN}/getMe"
     attempt = 0
     while True:
         attempt += 1
@@ -1042,8 +1043,11 @@ def main():
     if not OWNER_ID:
         logger.warning("⚠️ OWNER_TELEGRAM_ID = 0")
     _wait_for_telegram()
-    app = (Application.builder()
-           .token(BOT_TOKEN)
+    _api_base = _os.environ.get("TELEGRAM_API_BASE", "").rstrip("/")
+    _builder = Application.builder().token(BOT_TOKEN)
+    if _api_base:
+        _builder = _builder.base_url(f"{_api_base}/bot").base_file_url(f"{_api_base}/file/bot")
+    app = (_builder
            .request(_HTTPXRequest(connection_pool_size=32, connect_timeout=10,
                                   read_timeout=20, write_timeout=20, pool_timeout=10))
            .get_updates_request(_HTTPXRequest(connection_pool_size=2, connect_timeout=10,
