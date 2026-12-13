@@ -12,6 +12,35 @@ from telegram_bot.locales import TRANSLATIONS
 
 from telegram_bot.members import restore_leave_checks
 
+import os as _os
+import logging as _logging
+from telegram.request import HTTPXRequest as _HTTPXRequest
+
+_wd_logger = _logging.getLogger("bot.watchdog")
+_WATCHDOG_FAILS = {"n": 0}
+_WATCHDOG_MAX_FAILS = 5  # x 60s = ~5 minutes without reaching Telegram -> restart
+
+
+async def _global_error_handler(update, context):
+    err = context.error
+    if "Message is not modified" in str(err):
+        return
+    _wd_logger.error("Unhandled error: %r", err, exc_info=err)
+
+
+async def _watchdog_job(context):
+    """Exit the process if Telegram is unreachable so Railway restarts it."""
+    try:
+        await context.bot.get_me(read_timeout=15, connect_timeout=10, pool_timeout=10)
+        _WATCHDOG_FAILS["n"] = 0
+    except Exception as exc:
+        _WATCHDOG_FAILS["n"] += 1
+        _wd_logger.warning("Watchdog: Telegram unreachable (%s/%s): %r",
+                           _WATCHDOG_FAILS["n"], _WATCHDOG_MAX_FAILS, exc)
+        if _WATCHDOG_FAILS["n"] >= _WATCHDOG_MAX_FAILS:
+            _wd_logger.error("Watchdog: restarting process.")
+            _os._exit(1)
+
 
 # ==================== TEXT INPUT ROUTER ====================
 async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -961,6 +990,7 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ==================== MAIN ====================
 async def initialize_application(application: Application):
+    application.job_queue.run_repeating(_watchdog_job, interval=60, first=60)
     await restore_leave_checks(application)
     try:
         migrated = migrate_second_check_blocks()
@@ -991,8 +1021,13 @@ def main():
         logger.warning("⚠️ OWNER_TELEGRAM_ID = 0")
     app = (Application.builder()
            .token(BOT_TOKEN)
+           .request(_HTTPXRequest(connection_pool_size=32, connect_timeout=10,
+                                  read_timeout=20, write_timeout=20, pool_timeout=10))
+           .get_updates_request(_HTTPXRequest(connection_pool_size=2, connect_timeout=10,
+                                              read_timeout=30, write_timeout=20, pool_timeout=10))
            .post_init(initialize_application)
            .build())
+    app.add_error_handler(_global_error_handler)
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("buy", buy_command))
     app.add_handler(CommandHandler("debug", debug_command))
@@ -1014,7 +1049,7 @@ def main():
     app.add_handler(MessageHandler(filters.VIDEO, handle_video_upload))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_imap_document))
     logger.info("🤖 Bot started.")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.run_polling(allowed_updates=Update.ALL_TYPES, timeout=20, bootstrap_retries=-1)
 
 
 if __name__ == "__main__":
