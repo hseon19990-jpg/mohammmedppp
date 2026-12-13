@@ -17,6 +17,20 @@ import logging as _logging
 from telegram.request import HTTPXRequest as _HTTPXRequest
 
 _wd_logger = _logging.getLogger("bot.watchdog")
+
+# Force IPv4 for all outgoing connections. Some hosts have a broken IPv6 route to
+# api.telegram.org, which shows up as read timeouts / connection resets.
+# Set FORCE_IPV4=0 in the environment to disable.
+import socket as _socket
+if _os.environ.get("FORCE_IPV4", "1") != "0":
+    _orig_getaddrinfo = _socket.getaddrinfo
+
+    def _ipv4_only_getaddrinfo(host, port, family=0, *args, **kwargs):
+        return _orig_getaddrinfo(host, port, _socket.AF_INET, *args, **kwargs)
+
+    _socket.getaddrinfo = _ipv4_only_getaddrinfo
+# Optional relay for api.telegram.org (e.g. a Cloudflare Worker). Leave unset to connect directly.
+_TG_API_BASE = _os.environ.get("TELEGRAM_API_BASE", "").strip().rstrip("/")
 _WATCHDOG_FAILS = {"n": 0}
 _WATCHDOG_MAX_FAILS = 5  # x 60s = ~5 minutes without reaching Telegram -> restart
 
@@ -25,7 +39,7 @@ def _wait_for_telegram():
     """Block at startup until api.telegram.org answers getMe (instead of crashing)."""
     import time as _t, json as _j
     import urllib.request as _ur, urllib.error as _ue
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getMe"
+    url = f"{_TG_API_BASE or 'https://api.telegram.org'}/bot{BOT_TOKEN}/getMe"
     attempt = 0
     while True:
         attempt += 1
@@ -1044,6 +1058,8 @@ def main():
     _wait_for_telegram()
     app = (Application.builder()
            .token(BOT_TOKEN)
+           .base_url(f"{_TG_API_BASE}/bot" if _TG_API_BASE else "https://api.telegram.org/bot")
+           .base_file_url(f"{_TG_API_BASE}/file/bot" if _TG_API_BASE else "https://api.telegram.org/file/bot")
            .request(_HTTPXRequest(connection_pool_size=32, connect_timeout=10,
                                   read_timeout=20, write_timeout=20, pool_timeout=10))
            .get_updates_request(_HTTPXRequest(connection_pool_size=2, connect_timeout=10,
