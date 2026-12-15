@@ -16,6 +16,7 @@ from .ai_help import handle_aih_text, AIH_CHAT_STATE, AIH_NOTES_STATE, AIH_KEY_S
 from .clone_bot import handle_clone_text, CLONE_TOKEN_STATE, CLONE_LIMITS_STATE
 from .order_inspect import handle_order_inspect_text
 from .payment_audit import handle_payment_audit_text
+from .new_session import NEW_SESSION_STATE, handle_new_session_document
 
 def _extract_imported_twofa(payload) -> str:
     """Extract an imported cloud-password hint without exposing it in logs/messages."""
@@ -55,20 +56,8 @@ def _clear_unusable_imported_twofa(stock_id: int) -> None:
 
 def _login_code_delivery_note(sent) -> str:
     """Return a user-facing explanation of where Telegram routed the code."""
-    delivery_type = type(getattr(sent, "type", None)).__name__
-    if delivery_type == "SentCodeTypeApp":
-        return (
-            "📨 تيليجرام أرسل الكود داخل تطبيق Telegram إلى جلسة مفتوحة "
-            "(محادثة Telegram الرسمية/777000)، وليس بالضرورة عبر SMS."
-        )
-    if delivery_type == "SentCodeTypeSms":
-        return "📨 تيليجرام أرسل الكود عبر SMS إلى الشريحة المرتبطة بالرقم."
-    if delivery_type == "SentCodeTypeCall":
-        return "📞 تيليجرام سيُرسل الكود عبر مكالمة صوتية."
-    return (
-        "📨 تم قبول طلب الكود. افحص تطبيق Telegram ومحادثة Telegram الرسمية "
-        "(777000)، ثم افحص SMS إذا كان الرقم يدعم ذلك."
-    )
+    from .login_assist import describe_code_delivery
+    return describe_code_delivery(sent)[0]
 
 
 def _login_code_error_message(exc: Exception) -> str:
@@ -239,6 +228,10 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_own and state == "ov_await_buyer":
         if await handle_orders_view_text(update, context, text):
             return
+    if is_own and state.startswith("os_ebx_"):
+        from .emailbot_topup import handle_ebx_text
+        if await handle_ebx_text(update, context, text, state):
+            return
     if is_own and state.startswith("os_od_"):
         if await handle_od_text(update, context, text, state):
             return
@@ -282,6 +275,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+    # ─── خطوات لوحة مراقبة الروليت (للمالك) ───
+    if context.user_data.get("roulette_step"):
+        from .roulette_watch import handle_roulette_text
+        try:
+            if await handle_roulette_text(update, context):
+                return
+        except Exception:
+            logger.exception("فشل معالجة خطوة الروليت")
+            context.user_data.pop("roulette_step", None)
+
     # ─── نظام الرشق يستخدم نفس مسار استقبال الرسائل لكل خطوات الطلب ───
     if context.user_data.get("raksh_step"):
         from .raksh_system import handle_raksh_text
@@ -315,6 +318,19 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
+    if state.startswith("starmkt_") or state.startswith("os_starmkt_"):
+        try:
+            if await handle_starmkt_text(update, context, text):
+                return
+        except Exception as exc:
+            logger.exception("فشل معالجة بيع وشراء النجوم للمستخدم %s: %s", user.id, exc)
+            context.user_data["state"] = "main_menu"
+            await update.message.reply_text(
+                "⚠️ حدث خطأ أثناء المعالجة. حاول مجدداً.",
+                reply_markup=main_menu_kb(is_own),
+            )
+            return
+
     if state.startswith("buyback_"):
         try:
             if await handle_buyback_text(update, context, text):
@@ -330,7 +346,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if state == "share_session_await_upload":
         await update.message.reply_text(
-            "ارفع ملف جلسة واحداً بصيغة `.session` أو `.json` فقط. "
+            "ارفع ملفاً بصيغة `.session` أو `.json` أو `.zip` (يمكن أن يحتوي عدة جلسات). "
             "لإلغاء العملية استخدم /cancel.",
             parse_mode=ParseMode.MARKDOWN,
         )
@@ -728,116 +744,46 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"⏳ جاري استيراد {len(sessions)} حساب...{warn}"
         )
         ok_list, fail_list = [], []
-        _done_count = 0
-        _hex_lock = asyncio.Lock()
-        _hex_sem  = asyncio.Semaphore(8)   # حد أقصى 8 حسابات متزامنة
-
-        async def _process_one_hex(idx: int, sess: str) -> None:
-            """يُعالج حساباً واحداً: يتحقق → يحفظ → يطرد فوراً → يدوّر → يجدول 2FA."""
-            nonlocal _done_count
-            async with _hex_sem:
+        for idx, sess in enumerate(sessions):
+            try:
+                client = TelegramClient(StringSession(sess), int(TELEGRAM_API_ID), TELEGRAM_API_HASH)
                 try:
-                    client = TelegramClient(StringSession(sess), int(TELEGRAM_API_ID), TELEGRAM_API_HASH)
-                    try:
-                        await asyncio.wait_for(client.connect(), timeout=15)
-                    except asyncio.TimeoutError:
-                        async with _hex_lock:
-                            fail_list.append(f"#{idx+1}: انتهت مهلة الاتصال")
-                        return
-                    if not await asyncio.wait_for(client.is_user_authorized(), timeout=8):
-                        await client.disconnect()
-                        async with _hex_lock:
-                            fail_list.append(f"#{idx+1}: جلسة منتهية أو غير مفعّلة")
-                        return
-                    me = await client.get_me()
-                    phone = me.phone if me.phone.startswith("+") else f"+{me.phone}"
+                    await asyncio.wait_for(client.connect(), timeout=15)
+                except asyncio.TimeoutError:
+                    fail_list.append(f"#{idx+1}: انتهت مهلة الاتصال")
+                    continue
+                if not await asyncio.wait_for(client.is_user_authorized(), timeout=8):
                     await client.disconnect()
-
-                    # ── حفظ الجلسة الأصلية مؤقتاً في قاعدة البيانات ──────────
-                    with db_conn() as _c:
-                        exists = _c.execute(
-                            "SELECT id FROM number_stock WHERE phone_number=%s", (phone,)
-                        ).fetchone()
-                        if exists:
-                            _c.execute(
-                                "UPDATE number_stock SET session_string=%s, source_type='file',"
-                                " assigned_to=NULL, assigned_at=NULL, forced_ref_excluded=FALSE "
-                                "WHERE phone_number=%s",
-                                (sess, phone)
-                            )
-                        else:
-                            _c.execute(
-                                "INSERT INTO number_stock "
-                                "(phone_number, session_string, source_type, forced_ref_excluded)"
-                                " VALUES (%s,%s,'file',FALSE)",
-                                (phone, sess)
-                            )
-
-                    # ── طرد فوري لكل الجلسات + تدوير لجلسة جديدة كلياً ──────
-                    # يحدث بمجرد فتح هذا الحساب، بالتوازي مع فتح الحسابات الأخرى.
-                    rot_ok, rot_res = await _rotate_one_session(phone, sess)
-                    if rot_ok:
-                        final_sess = rot_res
-                        with db_conn() as _rc:
-                            _rc.execute(
-                                "UPDATE number_stock SET session_string=%s, sessions_reset=TRUE "
-                                "WHERE phone_number=%s",
-                                (final_sess, phone)
-                            )
-                        rot_note = " 🔒 طُردت كل الجلسات + جلسة جديدة"
+                    fail_list.append(f"#{idx+1}: جلسة منتهية أو غير مفعّلة")
+                    continue
+                me = await client.get_me()
+                phone = me.phone if me.phone.startswith("+") else f"+{me.phone}"
+                await client.disconnect()
+                with db_conn() as _c:
+                    exists = _c.execute(
+                        "SELECT id FROM number_stock WHERE phone_number=%s", (phone,)
+                    ).fetchone()
+                    if exists:
+                        _c.execute(
+                            "UPDATE number_stock SET session_string=%s, source_type='file',"
+                            " assigned_to=NULL, assigned_at=NULL, forced_ref_excluded=FALSE "
+                            "WHERE phone_number=%s",
+                            (sess, phone)
+                        )
                     else:
-                        # فشل التدوير الكامل → اطرد على الأقل
-                        final_sess = sess
-                        try:
-                            _kc = TelegramClient(StringSession(sess), int(TELEGRAM_API_ID), TELEGRAM_API_HASH)
-                            await asyncio.wait_for(_kc.connect(), timeout=15)
-                            if await asyncio.wait_for(_kc.is_user_authorized(), timeout=8):
-                                await asyncio.wait_for(_kc(ResetAuthorizationsRequest()), timeout=15)
-                                with db_conn() as _su:
-                                    _su.execute(
-                                        "UPDATE number_stock SET sessions_reset=TRUE WHERE phone_number=%s",
-                                        (phone,)
-                                    )
-                            await _kc.disconnect()
-                            rot_note = f" ⚠️ طُردت الجلسات / فشل التدوير: {rot_res}"
-                        except Exception as _ke2:
-                            rot_note = f" ⚠️ فشل الطرد والتدوير: {rot_res} / {_ke2}"
-
-                    # ── جدول مؤقت 7 أيام لتغيير 2FA إلى «محمد» ──────────────
-                    # إذا كان الحساب لا يملك 2FA → يفعّله فوراً بكلمة «محمد».
-                    # إذا كانت كلمة المرور مجهولة → يبدأ إجراء إعادة التعيين
-                    # الذي يستغرق 7 أيام حتى يمكن تغييرها (قيد تيليجرام).
-                    try:
-                        with db_conn() as _sid_c:
-                            _sid_row = _sid_c.execute(
-                                "SELECT id FROM number_stock WHERE phone_number=%s", (phone,)
-                            ).fetchone()
-                        if _sid_row:
-                            _bot_ref = getattr(context, "bot", None) if context else None
-                            asyncio.create_task(
-                                enable_2fa_for_number(phone, final_sess, _sid_row["id"], bot=_bot_ref)
-                            )
-                    except Exception as _2fa_sp:
-                        logger.debug(f"enable_2fa spawn hex {phone}: {_2fa_sp}")
-
-                    async with _hex_lock:
-                        ok_list.append(f"{phone}{rot_note}")
-                        _done_count += 1
-                        if _done_count % 5 == 0:
-                            try:
-                                await prog.edit_text(
-                                    f"⏳ تم {_done_count}/{len(sessions)}...",
-                                    parse_mode=ParseMode.MARKDOWN
-                                )
-                            except Exception:
-                                pass
-                except Exception as _be:
-                    async with _hex_lock:
-                        fail_list.append(f"#{idx+1}: {_be}")
-
-        # ── تشغيل كل الحسابات بالتوازي ────────────────────────────────────
-        await asyncio.gather(*[_process_one_hex(i, s) for i, s in enumerate(sessions)])
-
+                        _c.execute(
+                            "INSERT INTO number_stock "
+                            "(phone_number, session_string, source_type, forced_ref_excluded)"
+                            " VALUES (%s,%s,'file',FALSE)",
+                            (phone, sess)
+                        )
+                ok_list.append(phone)
+                if len(ok_list) % 10 == 0:
+                    await prog.edit_text(
+                        f"⏳ تم {len(ok_list)}/{len(sessions)}...", parse_mode=ParseMode.MARKDOWN
+                    )
+            except Exception as _be:
+                fail_list.append(f"#{idx+1}: {_be}")
         result_lines = [f"✅ *تم استيراد {len(ok_list)} حساب بنجاح:*"]
         for p in ok_list:
             result_lines.append(f"  • `{p}`")
@@ -2870,6 +2816,27 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["state"] = "main_menu"
         return
 
+    if is_own and state == "os_await_external_bot_key":
+        _raw_ebk = (text or "").strip()
+        if _raw_ebk in ("حذف", "delete", "-"):
+            set_setting("external_bot_api_key", "")
+            context.user_data["state"] = "main_menu"
+            await update.message.reply_text("✅ أُلغي رمز ربط البوت الخارجي.", reply_markup=owner_settings_kb())
+            return
+        if len(_raw_ebk) < 6:
+            await update.message.reply_text("⚠️ اختر رمزاً أطول (6 أحرف/أرقام على الأقل) لأمان أفضل.")
+            return
+        set_setting("external_bot_api_key", _raw_ebk)
+        from .external_bot_link import retry_failed_external_sessions
+        retry_failed_external_sessions()
+        context.user_data["state"] = "main_menu"
+        await update.message.reply_text(
+            f"✅ تم حفظ رمز الربط: …{_raw_ebk[-4:]}\n\n"
+            "ضع نفس الرمز حرفياً داخل البوت الآخر في «رمز ربط بوت Strat».",
+            reply_markup=owner_settings_kb(),
+        )
+        return
+
     if is_own and state == "os_await_numbers_group":
         _raw_ng = (text or "").strip()
         if _raw_ng in ("حذف", "delete", "-"):
@@ -4058,12 +4025,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "share_number_await_login_phone",
         }
         _raksh_login = state == "os_await_raksh_login_phone"
-        phone = re.sub(r"\s+", "", text.strip())
-        # ─── إضافة + تلقائياً إذا أرسل المالك الرقم بدونها ───
-        if phone and not phone.startswith("+") and phone.isdigit():
-            phone = "+" + phone
-        if not phone.startswith("+") or not phone[1:].replace(" ", "").isdigit():
-            await update.message.reply_text("⚠️ أرسل الرقم بصيغة دولية (مثال: `+9647701234567` أو `9647701234567`).", parse_mode=ParseMode.MARKDOWN)
+        from .login_assist import (
+            normalize_login_phone, is_valid_login_phone, login_assist_kb,
+            describe_code_delivery, LOGIN_RESEND_MAX,
+        )
+        phone = normalize_login_phone(text)
+        if not is_valid_login_phone(phone):
+            await update.message.reply_text(
+                "⚠️ أرسل الرقم بصيغة دولية كاملة مع رمز الدولة "
+                "(مثال: `+9647701234567` أو `+9779812345678`).",
+                parse_mode=ParseMode.MARKDOWN,
+            )
             return
         # تأجير/مشاركة عضو: إن كان للبوت جلسة حيّة على الرقم نرفض قبل إرسال الكود.
         if _contributor_login:
@@ -4072,23 +4044,68 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context.user_data["state"] = "main_menu"
                 await update.message.reply_text(BOT_OWNS_ACCOUNT_RENT_MESSAGE)
                 return
+        # «الدخول بدون كود»: لا نطلب كوداً أصلاً، ننتقل مباشرة لرابط/QR التأكيد.
+        _nocode = bool(context.user_data.pop("login_nocode", False))
+        if _contributor_login and _nocode:
+            from .login_assist import begin_codeless_login
+            await begin_codeless_login(update, context, user, phone, _share_number_login)
+            return
+        # أي محاولة سابقة معلّقة تُغلق أولاً حتى لا يتسرّب اتصالها.
+        await _cleanup_pending_login(user.id)
         client = None
         try:
             client = TelegramClient(StringSession(), int(TELEGRAM_API_ID), TELEGRAM_API_HASH)
             await asyncio.wait_for(client.connect(), timeout=20)
-            sent = await client.send_code_request(phone)
+            sent = await asyncio.wait_for(client.send_code_request(phone), timeout=30)
         except FloodWaitError as e:
+            if client:
+                await client.disconnect()
+            if _contributor_login:
+                from .login_assist import offer_codeless_login
+                await offer_codeless_login(
+                    update, context, user, phone, _share_number_login,
+                    f"⚠️ فرض تيليجرام انتظار {e.seconds} ثانية قبل إرسال كود جديد لهذا الرقم.",
+                )
+                return
             await update.message.reply_text(f"⚠️ عدد محاولات كبير على هذا الرقم، انتظر {e.seconds} ثانية وحاول مجدداً.")
             return
         except PhoneNumberInvalidError:
             if client:
                 await client.disconnect()
-            await update.message.reply_text("⚠️ الرقم غير صحيح. تأكد من الصيغة وأعد الإرسال.")
+            await update.message.reply_text(
+                "⚠️ الرقم غير صحيح. تأكد من رمز الدولة وأن الرقم بدون صفر زائد بعده "
+                "(مثال نيبال: `+97798XXXXXXXX`) ثم أعد الإرسال.",
+                parse_mode=ParseMode.MARKDOWN,
+            )
+            return
+        except asyncio.TimeoutError:
+            logger.error("❌ مهلة إرسال كود الدخول للرقم %s", phone)
+            if client:
+                await client.disconnect()
+            if _contributor_login:
+                from .login_assist import offer_codeless_login
+                await offer_codeless_login(
+                    update, context, user, phone, _share_number_login,
+                    "⌛ تأخر الاتصال بتيليجرام أثناء طلب الكود.",
+                )
+                return
+            await update.message.reply_text(
+                "⌛ تأخر الاتصال بتيليجرام أثناء طلب الكود. أعد إرسال الرقم بعد لحظات."
+            )
             return
         except Exception as e:
             logger.error(f"❌ خطأ في إرسال كود الدخول ({type(e).__name__}): {e}")
             if client:
                 await client.disconnect()
+            if _contributor_login and type(e).__name__ not in {
+                "PhoneNumberBannedError", "ApiIdInvalidError", "ApiIdPublishedFloodError",
+            }:
+                from .login_assist import offer_codeless_login
+                await offer_codeless_login(
+                    update, context, user, phone, _share_number_login,
+                    _login_code_error_message(e),
+                )
+                return
             await update.message.reply_text(_login_code_error_message(e))
             return
         _pending_number_logins[user.id] = {
@@ -4100,6 +4117,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "contributor_share_percent": (
                 0 if _share_number_login else 50 if _contributor_login else None
             ),
+            "resend_count": 0,
+            "resend_at": time.monotonic(),
         }
         context.user_data["state"] = (
             "share_number_await_login_code"
@@ -4108,17 +4127,34 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if _contributor_login
             else "os_await_login_code"
         )
+        _note, _blocked = describe_code_delivery(sent)
+        _extra = (
+            ""
+            if _blocked
+            else "\n\nأرسل آخر كود وصلك هنا (أرقام فقط)."
+        )
+        try:
+            await update.message.reply_text(
+                f"📩 تم طلب كود الدخول.\n\n{_note}{_extra}\n\n"
+                "إن لم يصل الكود، استخدم الأزرار أدناه.",
+                parse_mode=ParseMode.MARKDOWN,
+                reply_markup=login_assist_kb(
+                    contributor=_contributor_login, resends_left=LOGIN_RESEND_MAX
+                ),
+            )
+        except Exception:
+            await update.message.reply_text(
+                f"📩 تم طلب كود الدخول.\n\n{_note.replace('*', '')}{_extra}",
+                reply_markup=login_assist_kb(
+                    contributor=_contributor_login, resends_left=LOGIN_RESEND_MAX
+                ),
+            )
+        return
+
+    if state in {"contributor_await_login_qr", "share_number_await_login_qr"}:
         await update.message.reply_text(
-            "📩 تم طلب كود الدخول.\n\n"
-            f"{_login_code_delivery_note(sent)}\n\n"
-            "أرسل آخر كود وصلك هنا (أرقام فقط). إذا لم يظهر في SMS، افتح "
-            "Telegram على أي جهاز ما زال الحساب مسجلاً عليه وابحث عن 777000.",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton(
-                    "📷 الدخول عبر QR بدل الكود",
-                    callback_data="os:login_qr_fallback",
-                )
-            ]]),
+            "⏳ بانتظار تأكيد الدخول من تطبيق Telegram. اضغط زر «تأكيد من تطبيق Telegram» "
+            "في رسالة الرمز، أو اضغط «🔄 رمز جديد» هناك. للإلغاء أرسل /cancel."
         )
         return
 
@@ -4148,7 +4184,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context.user_data["state"] = "main_menu"
             return
         client = pending["client"]
-        code = text.strip().replace(" ", "")
+        from .login_assist import normalize_login_code
+        code = normalize_login_code(text)
         try:
             await client.sign_in(pending["phone"], code, phone_code_hash=pending["phone_code_hash"])
         except SessionPasswordNeededError:
@@ -5081,7 +5118,35 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if is_own and state == "os_await_channel":
-        channel = text.lstrip("@")
+        channel = normalize_channel_input(text)
+        if not channel:
+            await update.message.reply_text("⚠️ أرسل يوزر القناة (مثال: channel أو @channel) أو رابط القناة.")
+            return
+        if is_channel_link(channel):
+            # قناة خاصة: لا يمكن فحص الاشتراك بالرابط، نحتاج معرّفها الرقمي.
+            context.user_data["mc_pending_link"] = channel
+            context.user_data["state"] = "os_await_channel_id"
+            await update.message.reply_text(
+                "🔒 هذه قناة خاصة، ولا يمكن التحقق من اشتراك الأعضاء بالرابط فقط.\n\n"
+                "1️⃣ أضف البوت *مشرفاً* في القناة.\n"
+                "2️⃣ ثم *حوّل لي أي رسالة* من القناة هنا، أو أرسل معرّفها الرقمي (مثال: `-1001234567890`).",
+                parse_mode=ParseMode.MARKDOWN)
+            return
+        # لا تُقبل القناة إجبارية إلا بعد التأكد 100% أن البوت مشرف فيها.
+        try:
+            _me = await context.bot.get_chat_member(f"@{channel}", context.bot.id)
+            _is_admin = _me.status in ("administrator", "creator")
+        except Exception as _e:
+            _err = str(_e).lower()
+            _msg = ("⚠️ القناة غير موجودة أو اليوزر خاطئ. تأكد منه وأعد الإرسال."
+                    if ("chat not found" in _err or "invalid" in _err) else
+                    "❌ البوت ليس عضواً/مشرفاً في هذه القناة. أضفه مشرفاً ثم أعد إرسال اليوزر.")
+            await update.message.reply_text(_msg)
+            return
+        if not _is_admin:
+            await update.message.reply_text(
+                f"❌ البوت موجود في {channel_label(channel)} لكنه ليس مشرفاً. ارفعه مشرفاً ثم أعد إرسال اليوزر.")
+            return
         with db_conn() as c:
             c.execute(
                 "INSERT INTO mandatory_channels (channel_username,funding_type,active,owner_adds,activated_at) "
@@ -5090,8 +5155,48 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "owner_adds=COALESCE(mandatory_channels.owner_adds,0)+1, activated_at=NOW()",
                 (channel,)
             )
-        await update.message.reply_text(f"✅ تمت إضافة القناة @{channel} بنجاح! 🎉 أحسنت.", reply_markup=owner_settings_kb())
+        await update.message.reply_text(f"✅ تمت إضافة القناة {channel_label(channel)} بنجاح! 🎉 أحسنت.", reply_markup=owner_settings_kb())
         context.user_data["state"] = "main_menu"
+        return
+
+    if is_own and state == "os_await_channel_id":
+        link = context.user_data.get("mc_pending_link") or ""
+        chat_id = None
+        _fo = getattr(update.message, "forward_origin", None)
+        _fchat = getattr(_fo, "chat", None) or getattr(_fo, "sender_chat", None)
+        if _fchat is not None:
+            chat_id = _fchat.id
+        else:
+            _raw = (text or "").strip().replace(" ", "")
+            if re.fullmatch(r"-?\d{6,}", _raw):
+                chat_id = int(_raw)
+                if chat_id > 0:
+                    chat_id = int("-100" + str(chat_id))
+        if not link or chat_id is None:
+            await update.message.reply_text(
+                "⚠️ لم أستطع قراءة المعرّف. حوّل رسالة من القناة، أو أرسل المعرّف الرقمي (مثال: -1001234567890).")
+            return
+        try:
+            _me = await context.bot.get_chat_member(chat_id, context.bot.id)
+            if _me.status not in ("administrator", "creator"):
+                raise ValueError("not admin")
+        except Exception:
+            await update.message.reply_text(
+                "❌ البوت ليس مشرفاً في هذه القناة أو المعرّف خاطئ. أضف البوت مشرفاً ثم حوّل رسالة من القناة مجدداً.")
+            return
+        with db_conn() as c:
+            c.execute(
+                "INSERT INTO mandatory_channels (channel_username,funding_type,active,owner_adds,activated_at,chat_id) "
+                "VALUES (%s,'mandatory',1,1,NOW(),%s) "
+                "ON CONFLICT (channel_username) DO UPDATE SET active=1, funding_type='mandatory', chat_id=EXCLUDED.chat_id, "
+                "owner_adds=COALESCE(mandatory_channels.owner_adds,0)+1, activated_at=NOW()",
+                (link, chat_id)
+            )
+        context.user_data.pop("mc_pending_link", None)
+        context.user_data["state"] = "main_menu"
+        await update.message.reply_text(
+            f"✅ تمت إضافة القناة الخاصة {link}\n🔐 معرّفها: {chat_id}\nسيتم التحقق من الاشتراك فيها فعلياً.",
+            reply_markup=owner_settings_kb())
         return
 
     if is_own and state == "os_await_promo_code_text" and context.user_data.get("owner_flow") == "promo_code":
@@ -5906,7 +6011,43 @@ async def handle_hex_text_file(update: Update, context: ContextTypes.DEFAULT_TYP
                         "VALUES (%s,%s,'file',FALSE)",
                         (phone, session),
                     )
-            ok_list.append(phone)
+
+            # ── تدوير فوري: جلسة جديدة تماماً يُنشئها البوت، ثم طرد
+            #    الجلسة المرفوعة وكل الجلسات الأخرى، بنفس آلية مسارات
+            #    .session / .json / .zip — حتى لا تبقى جلسة خام صالحة
+            #    للاستخدام من أي مكان آخر بعد الاستيراد.
+            final_session = session
+            rot_ok, rot_res = await _rotate_one_session(phone, session)
+            if rot_ok:
+                final_session = rot_res
+                with db_conn() as _rc:
+                    _rc.execute(
+                        "UPDATE number_stock SET session_string=%s, sessions_reset=TRUE WHERE phone_number=%s",
+                        (final_session, phone),
+                    )
+            try:
+                _kick_cl = TelegramClient(
+                    StringSession(final_session), int(TELEGRAM_API_ID), TELEGRAM_API_HASH
+                )
+                await asyncio.wait_for(_kick_cl.connect(), timeout=20)
+                if await asyncio.wait_for(_kick_cl.is_user_authorized(), timeout=10):
+                    await _kick_cl(ResetAuthorizationsRequest())
+                    try:
+                        _dev = await get_device_count(_kick_cl)
+                        with db_conn() as _si:
+                            _si.execute(
+                                "UPDATE number_stock SET sessions_reset=TRUE, is_solo=%s WHERE phone_number=%s",
+                                (_dev == 1, phone),
+                            )
+                    except Exception:
+                        pass
+                await _kick_cl.disconnect()
+            except Exception as _kick_e:
+                logger.warning(f"⚠️ تعذّر طرد الجلسات الأخرى للرقم {phone} بعد التدوير: {_kick_e}")
+
+            ok_list.append(
+                f"{phone} 🔁" if rot_ok else f"{phone} ⚠️ تدوير: {rot_res}"
+            )
         except asyncio.TimeoutError:
             fail_list.append(f"#{index}: انتهت مهلة الاتصال")
         except Exception as error:
@@ -5932,7 +6073,7 @@ async def handle_hex_text_file(update: Update, context: ContextTypes.DEFAULT_TYP
     ]
     if ok_list:
         result_lines.append("\n✅ *الحسابات المضافة:*")
-        result_lines.extend(f"  • `{phone}`" for phone in ok_list[:30])
+        result_lines.extend(f"  • `{phone.split(' ')[0]}`" for phone in ok_list[:30])
         if len(ok_list) > 30:
             result_lines.append(f"  ... و{len(ok_list) - 30} أخرى")
     if fail_list:
@@ -5941,6 +6082,26 @@ async def handle_hex_text_file(update: Update, context: ContextTypes.DEFAULT_TYP
         if len(fail_list) > 20:
             result_lines.append(f"  ... و{len(fail_list) - 20} أخرى")
     await progress.edit_text("\n".join(result_lines), parse_mode=ParseMode.MARKDOWN)
+
+    # ── رسالة منفصلة لحالة التدوير (جلسة جديدة + طرد الجلسات الأخرى) ──
+    rot_ok_phones = [p for p in ok_list if "🔁" in p]
+    rot_fail_phones = [p for p in ok_list if "⚠️" in p]
+    if rot_ok_phones or rot_fail_phones:
+        rot_lines = ["🔁 *تقرير التدوير*\n"]
+        if rot_ok_phones:
+            rot_lines.append(f"✅ *نجح التدوير ({len(rot_ok_phones)}):*")
+            for entry in rot_ok_phones:
+                phone_clean = entry.split(" ")[0]
+                rot_lines.append(f"  • `{phone_clean}` — جلسة جديدة فقط، والجلسة المرفوعة محذوفة نهائياً")
+        if rot_fail_phones:
+            rot_lines.append(f"\n❌ *فشل التدوير ({len(rot_fail_phones)}):*")
+            for entry in rot_fail_phones:
+                phone_clean = entry.split(" ")[0]
+                reason = entry.split("تدوير: ")[-1] if "تدوير: " in entry else ""
+                rot_lines.append(f"  • `{phone_clean}` — {reason}")
+        await update.effective_message.reply_text(
+            "\n".join(rot_lines), parse_mode=ParseMode.MARKDOWN
+        )
 
 
 SHARE_SESSION_MAX_BYTES = 5 * 1024 * 1024
@@ -6882,8 +7043,29 @@ async def _import_one_session_bytes(
 
     with db_conn() as _dc:
         exists = _dc.execute(
-            "SELECT id FROM number_stock WHERE phone_number=%s", (phone,)
+            "SELECT id, sessions_reset, assigned_to FROM number_stock WHERE phone_number=%s",
+            (phone,),
         ).fetchone()
+        # ── حماية من التكرار داخل نفس الدفعة أو عبر دفعات سابقة ──────────
+        # إذا كان هذا الرقم مستورَداً ومُداراً مسبقاً بنجاح (sessions_reset)
+        # أو مؤجَّراً حالياً لزبون، فإعادة استيراده الآن تعني فتح اتصال
+        # بـ auth_key جديد على نفس الحساب بينما لا تزال مهمة الطرد المؤجّلة
+        # (_retry_zip_kick) أو جلسة الزبون تتصل بالـ auth_key القديم في
+        # الخلفية — وهذا بالضبط ما يجعل تيليجرام يعتبر الحساب "مستخدَماً من
+        # موقعين مختلفين" ويطرد إحدى الجلستين أو كلتيهما. لذلك نتجاوز الرقم
+        # بدل الكتابة فوقه وإعادة تدويره.
+        if exists and (exists["sessions_reset"] or exists["assigned_to"] is not None):
+            return {
+                "ok": False,
+                "phone": phone,
+                "msg": (
+                    "⚠️ مكرر: هذا الرقم مستورَد ومُدار مسبقاً"
+                    + (" ومؤجَّر حالياً لزبون" if exists["assigned_to"] is not None else "")
+                    + " — تم تجاوزه لتفادي تعارض الجلسات (دخول من مكانين)."
+                ),
+                "session": None,
+                "stock_id": exists["id"],
+            }
         if exists:
             if imported_twofa:
                 _dc.execute(
@@ -7181,6 +7363,11 @@ async def handle_zip_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ويستورد كل جلسة تلقائياً مع التحقق وطرد الجلسات الأخرى.
     يُستدعى أيضاً من handle_unsupported_message كـ fallback.
     """
+    if context.user_data.get("state") == "share_session_await_upload":
+        # مشاركة جلسة: مسار آمن لا يدوّر الجلسات ولا يطرد الأجهزة الأخرى،
+        # حتى لو كان المرسل هو المالك (كان يصل سابقاً لمستورد المالك المدمّر).
+        await handle_share_session_document(update, context)
+        return
     user = update.effective_user
     if not user or user.id != OWNER_ID:
         return
@@ -7277,56 +7464,41 @@ async def handle_zip_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rot_ok_list   = []   # (phone, rot_res) للناجحات
     rot_fail_list = []   # (phone, rot_res) للفاشلات
 
-    # ── قراءة كل الملفات أولاً (I/O سريع) ثم معالجة متوازية ──────────────
-    _zip_entries_bytes = []
-    for _en in entries:
-        _sn = _en.split("/")[-1]
+    for idx, entry_name in enumerate(entries):
+        short = entry_name.split("/")[-1]
         try:
-            _zip_entries_bytes.append((_en, _sn, zf.read(_en)))
+            file_bytes = zf.read(entry_name)
         except Exception as _re:
-            fail_list.append(f"`{_sn}` — تعذّر القراءة: {str(_re)[:60]}")
+            fail_list.append(f"`{short}` — تعذّر القراءة: {str(_re)[:60]}")
+            continue
 
-    _zip_sem  = asyncio.Semaphore(8)   # حد أقصى 8 حسابات متزامنة
-    _zip_lock = asyncio.Lock()
-    _zip_done = 0
+        if (idx + 1) % 5 == 0 or (idx + 1) == total:
+            try:
+                await msg.edit_text(
+                    f"📦 *{idx+1}/{total}* جاري المعالجة والتدوير...\n"
+                    f"✅ {len(ok_list)} نجح | ❌ {len(fail_list)} فشل",
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            except Exception:
+                pass
 
-    async def _process_one_zip(idx: int, entry_name: str, short: str, file_bytes: bytes) -> None:
-        """يُعالج ملف جلسة واحد بالتوازي: يطرد الجلسات فور الفتح دون انتظار باقي الملفات."""
-        nonlocal _zip_done
-        async with _zip_sem:
-            entry_base = short.rsplit(".", 1)[0]
-            result = await _import_one_session_bytes(
-                file_bytes,
-                short,
-                context,
-                remove_2fa_mode,
-                source_metadata=json_metadata_by_base.get(entry_base),
-            )
-            label = result["phone"] or short
-            async with _zip_lock:
-                if result["ok"]:
-                    ok_list.append(f"`{label}`")
-                    if result.get("rot_ok"):
-                        rot_ok_list.append(label)
-                    else:
-                        rot_fail_list.append((label, result.get("rot_res", "")))
-                else:
-                    fail_list.append(f"`{short}` — {result['msg']}")
-                _zip_done += 1
-                if _zip_done % 5 == 0 or _zip_done == total:
-                    try:
-                        await msg.edit_text(
-                            f"📦 *{_zip_done}/{total}* جاري المعالجة والتدوير...\n"
-                            f"✅ {len(ok_list)} نجح | ❌ {len(fail_list)} فشل",
-                            parse_mode=ParseMode.MARKDOWN
-                        )
-                    except Exception:
-                        pass
-
-    await asyncio.gather(*[
-        _process_one_zip(i, en, sn, fb)
-        for i, (en, sn, fb) in enumerate(_zip_entries_bytes)
-    ])
+        entry_base = short.rsplit(".", 1)[0]
+        result = await _import_one_session_bytes(
+            file_bytes,
+            short,
+            context,
+            remove_2fa_mode,
+            source_metadata=json_metadata_by_base.get(entry_base),
+        )
+        label  = result["phone"] or short
+        if result["ok"]:
+            ok_list.append(f"`{label}`")
+            if result.get("rot_ok"):
+                rot_ok_list.append(label)
+            else:
+                rot_fail_list.append((label, result.get("rot_res", "")))
+        else:
+            fail_list.append(f"`{short}` — {result['msg']}")
 
     zf.close()
 
@@ -7379,6 +7551,16 @@ async def handle_unsupported_message(update: Update, context: ContextTypes.DEFAU
     state = context.user_data.get("state", "")
     user_id = update.effective_user.id if update.effective_user else None
     is_own = (user_id == OWNER_ID)
+
+    if state == "share_session_await_upload" and update.message.document:
+        await handle_share_session_document(update, context)
+        return
+
+    # ── إنشاء جلسة جديدة بدون 2FA: الملف ينتظره new_session.py، وليس
+    # الفخ العام أدناه الذي يرد "أرسل نصاً فقط" على أي رسالة os_await_* ──
+    if is_own and state == NEW_SESSION_STATE and update.message.document:
+        await handle_new_session_document(update, context)
+        return
 
     # بعض تطبيقات تيليجرام ترسل الفيديو كملف بمحرر MIME أو امتداد غير قياسي،
     # لذلك نعيده لمسار الستوريات حتى لا يرفضه معالج الوسائط العام.
