@@ -1674,6 +1674,25 @@ async def send_leave_video_to_user(context: ContextTypes.DEFAULT_TYPE, user_id: 
     return False
 
 
+async def send_leave_warning_to_user(context: ContextTypes.DEFAULT_TYPE, user_id: int, email: str):
+    """عند إرسال العضو إيميلاً للإكمال: فيديو المغادرة + تحذير (خصم النصف وتأخير 24 ساعة إن لم يغادر)."""
+    text = t(user_id, "leave_warning_caption", email=email)
+    video_path = load_config().get("video_leave")
+    if video_path and Path(video_path).exists():
+        try:
+            with open(video_path, "rb") as fh:
+                await context.bot.send_video(chat_id=user_id, video=fh, caption=text,
+                                             parse_mode=ParseMode.MARKDOWN, supports_streaming=True)
+            return True
+        except Exception as e:
+            logger.error(f"Error sending leave warning video to {user_id}: {e}")
+    try:
+        await context.bot.send_message(chat_id=user_id, text=text, parse_mode=ParseMode.MARKDOWN)
+    except Exception:
+        pass
+    return False
+
+
 def schedule_imap_prealert(job_queue, user_id: int, email: str, release_at: Optional[str]):
     """تنبيه المشرفين قبل 5 دقائق من موعد التسليم إن لم يُراجَع حساب الـ IMAP بعد."""
     release_time = parse_iso_datetime(release_at)

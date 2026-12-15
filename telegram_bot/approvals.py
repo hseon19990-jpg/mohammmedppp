@@ -698,9 +698,41 @@ async def admin_accept_completed(update: Update, context: ContextTypes.DEFAULT_T
     await admin_verify_and_store(update, context, target_uid, index, hold_seconds=get_leave_hold_seconds())
 
 
+LEAVE_PENALTY_EXTRA_SECONDS = 24 * 3600   # تأخير إضافي عند عدم مغادرة العضو للحساب
+
+
+def leave_penalty_amount(amount: float) -> float:
+    """عقوبة عدم المغادرة: نصف المبلغ."""
+    return cents_to_money(money_to_cents(amount) // 2)
+
+
+async def admin_logout_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """جواب المشرف: هل غادر العضو الحساب (سجّل خروج)؟ ثم متابعة الإكمال."""
+    query = update.callback_query
+    uid = query.from_user.id
+    if not is_admin(uid):
+        await query.answer("🚫", show_alert=True)
+        return
+    parts = query.data.split(":")
+    target_uid, token, left = int(parts[1]), parts[2], parts[3] == "1"
+    match = find_pending_request(get_user(target_uid), token)
+    if match is None:
+        await query.edit_message_text(
+            t(uid, "appr_not_found"),
+            reply_markup=kb_single(t(uid, "appr_btn_requests"), "admin_requests:0"))
+        return
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)   # منع الضغط المزدوج
+    except Exception:
+        pass
+    await admin_verify_and_store(update, context, target_uid, match[0],
+                                 hold_seconds=get_leave_hold_seconds(), member_left=left)
+
+
 async def admin_verify_and_store(update: Update, context: ContextTypes.DEFAULT_TYPE,
                                   target_uid: int, index: int,
-                                  hold_seconds: Optional[int] = None):
+                                  hold_seconds: Optional[int] = None,
+                                  member_left: Optional[bool] = None):
     from telegram_bot.members import schedule_leave_check
     if hold_seconds is None:
         hold_seconds = get_leave_hold_seconds()
@@ -712,6 +744,21 @@ async def admin_verify_and_store(update: Update, context: ContextTypes.DEFAULT_T
         await reply_target.reply_text(t(admin_id, "appr_not_found"))
         return
     request = pending[index]
+    if member_left is None:
+        # آخر خطوة قبل إنهاء العملية: اسأل المشرف هل غادر العضو الحساب
+        _tok = account_callback_token(request.get("email", ""))
+        await reply_target.reply_text(
+            "🚪 <b>هل غادر العضو الحساب (سجّل خروج)؟</b>\n\n"
+            f"📧 <code>{tg_html_escape(request.get('email', ''))}</code>\n\n"
+            "✅ نعم: لا عقوبة على العضو.\n"
+            "❌ لا: يُخصم نصف المبلغ ويتأخر التسليم 24 ساعة زيادة.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb_vertical([
+                ("✅ نعم، سجّل خروج", f"admin_logout_ans:{target_uid}:{_tok}:1"),
+                ("❌ لا، لم يسجّل", f"admin_logout_ans:{target_uid}:{_tok}:0"),
+                ("🔙 إلغاء", f"admin_completion_cancel:{target_uid}:{_tok}"),
+            ]))
+        return
     email = request.get("email", "")
     password = request.get("password", "")
     totp = request.get("totp", "")
@@ -788,6 +835,12 @@ async def admin_verify_and_store(update: Update, context: ContextTypes.DEFAULT_T
     full_price_cents = money_to_cents(get_tier_prices(acc_type)["tier_3"])
     original_amount = cents_to_money(original_amount_cents)
     admin_bonus = cents_to_money(max(0, full_price_cents - original_amount_cents))
+    # عقوبة عدم المغادرة: خصم نصف المبلغ + 24 ساعة تأخير (مكافأة المشرف لا تتأثر)
+    penalty = 0.0
+    if member_left is False:
+        penalty = leave_penalty_amount(original_amount)
+        hold_seconds += LEAVE_PENALTY_EXTRA_SECONDS
+    credited = cents_to_money(original_amount_cents - money_to_cents(penalty))
 
     # ═══ NEW: تسجيل نشاط الأدمن ═══
     record_admin_activity(admin_id, "accept")
@@ -827,7 +880,8 @@ async def admin_verify_and_store(update: Update, context: ContextTypes.DEFAULT_T
     approval_time = datetime.now(timezone.utc)
     account_record = {
         "email": email, "password": password, "totp": totp, "app_pass": app_pass,
-        "amount": original_amount, "admin_bonus": admin_bonus,
+        "amount": credited, "admin_bonus": admin_bonus,
+        "logout_penalty": penalty, "member_left": bool(member_left),
         "completed_by_admin": admin_id, "completed_by_admin_name": admin_name_str,
         "completed_by_admin_username": admin_username, "completed_at": approval_time.isoformat(),
         "timestamp": approval_time.isoformat(), "approval_time": approval_time.isoformat(),
@@ -855,13 +909,15 @@ async def admin_verify_and_store(update: Update, context: ContextTypes.DEFAULT_T
 
     user_data.setdefault("approved_accounts", []).append(account_record)
     user_data["pending_balance"] = clamp_money(float(user_data.get("pending_balance", 0.0)) - original_amount)
-    user_data["hold_balance"] = clamp_money(float(user_data.get("hold_balance", 0.0)) + original_amount)
-    user_data["total_credited_balance"] = clamp_money(float(user_data.get("total_credited_balance", 0.0) or 0.0) + original_amount)
+    user_data["hold_balance"] = clamp_money(float(user_data.get("hold_balance", 0.0)) + credited)
+    user_data["total_credited_balance"] = clamp_money(float(user_data.get("total_credited_balance", 0.0) or 0.0) + credited)
     user_data["total_approved_emails"] = int(user_data.get("total_approved_emails", 0)) + 1
     pending.pop(index)
     user_data["pending_requests"] = pending
     hold_hours = hold_seconds // 3600
-    add_transaction(user_data, "hold", original_amount, f"Completed by admin {admin_id} - hold {hold_hours}h", email)
+    add_transaction(user_data, "hold", credited, f"Completed by admin {admin_id} - hold {hold_hours}h", email)
+    if penalty > 0:
+        add_transaction(user_data, "penalty", penalty, "Not-left penalty (half price) +24h hold", email)
     register_approval_reset(user_data)
     save_user(target_uid, user_data)
 
@@ -903,8 +959,13 @@ async def admin_verify_and_store(update: Update, context: ContextTypes.DEFAULT_T
     try:
         await context.bot.send_message(
             chat_id=target_uid,
-            text=t(target_uid, "member_account_verified_msg", email=email, amount=original_amount, hours=hold_hours),
+            text=t(target_uid, "member_account_verified_msg", email=email, amount=credited, hours=hold_hours),
             parse_mode=ParseMode.MARKDOWN)
+        if penalty > 0:
+            await context.bot.send_message(
+                chat_id=target_uid,
+                text=t(target_uid, "leave_penalty_applied_msg", email=email, penalty=penalty),
+                parse_mode=ParseMode.MARKDOWN)
     except Exception:
         pass
 
@@ -912,7 +973,8 @@ async def admin_verify_and_store(update: Update, context: ContextTypes.DEFAULT_T
         context.user_data.pop(k, None)
 
     await reply_target.reply_text(
-        t(admin_id, "admin_account_accepted_msg", email=email, amount=original_amount, bonus=admin_bonus),
+        t(admin_id, "admin_account_accepted_msg", email=email, amount=credited, bonus=admin_bonus)
+        + (f"\n\n⚠️ لم يغادر العضو: خُصم ${penalty:.2f} (النصف) وتأخر التسليم 24 ساعة." if penalty > 0 else ""),
         parse_mode=ParseMode.MARKDOWN,
         reply_markup=kb_single(t(admin_id, "appr_btn_requests"), "admin_requests:0"))
 
@@ -3778,7 +3840,7 @@ async def admin_recovery_finish(update: Update, context: ContextTypes.DEFAULT_TY
     bonus = recovery_finish_bonus() if uid != OWNER_ID else 0.0
     token = account_callback_token(request.get("email", ""))
     await query.edit_message_text(
-        "🏁 <b>تأكيد إنهاء الإيميل ببريد استرداد فقط</b>\n\n"
+        "🏁 <b>تأكيد إنهاء الإيميل ببريد استرداد فقط</b>\n🚪 <b>هل غادر العضو الحساب (سجّل خروج)؟</b>\n\n"
         f"📧 <code>{tg_html_escape(request.get('email', ''))}</code>\n"
         f"🔑 <code>{tg_html_escape(request.get('password', ''))}</code>\n"
         f"📮 بريد الاسترداد: <code>{tg_html_escape(rec.get('email', ''))}</code>\n\n"
@@ -3786,8 +3848,9 @@ async def admin_recovery_finish(update: Update, context: ContextTypes.DEFAULT_TY
         f"👮 مكافأتك: <b>${bonus:.2f}</b>\n\n"
         "سيذهب الإيميل إلى قسم «بريد الاسترداد» عند المالك بصيغة إيميل:باسورد:بريد_الاسترداد.",
         parse_mode=ParseMode.HTML,
-        reply_markup=kb_vertical([("✅ تأكيد الإنهاء", f"admin_recovery_finish_ok:{target_uid}:{token}"),
-                                  ("❌ إلغاء", f"admin_completion_cancel:{target_uid}:{token}")]))
+        reply_markup=kb_vertical([("✅ نعم، سجّل خروج (تأكيد الإنهاء)", f"admin_recovery_finish_ok:{target_uid}:{token}:1"),
+                                  ("❌ لا، لم يسجّل (خصم النصف + 24 ساعة)", f"admin_recovery_finish_ok:{target_uid}:{token}:0"),
+                                  ("🔙 إلغاء", f"admin_completion_cancel:{target_uid}:{token}")]))
 
 
 async def admin_recovery_finish_ok(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3796,6 +3859,7 @@ async def admin_recovery_finish_ok(update: Update, context: ContextTypes.DEFAULT
     admin_id = query.from_user.id
     parts = query.data.split(":")
     target_uid, token = int(parts[1]), parts[2]
+    member_left = not (len(parts) > 3 and parts[3] == "0")
     user_data = get_user(target_uid)
     match = find_pending_request(user_data, token)
     request = match[1] if match else None
@@ -3809,6 +3873,9 @@ async def admin_recovery_finish_ok(update: Update, context: ContextTypes.DEFAULT
     email = request.get("email", "")
     req_amount = cents_to_money(money_to_cents(request.get("amount", 0.0)))   # ما كان محجوزاً بانتظار الطلب
     amount = recovery_finish_member_amount(request)                            # ما يستحقه العضو فعلاً (خطوتان)
+    penalty = 0.0 if member_left else leave_penalty_amount(amount)
+    amount = cents_to_money(money_to_cents(amount) - money_to_cents(penalty))
+    hold_secs = get_leave_hold_seconds() + (0 if member_left else LEAVE_PENALTY_EXTRA_SECONDS)
     bonus = recovery_finish_bonus() if admin_id != OWNER_ID else 0.0
     now = datetime.now(timezone.utc)
     admin_user = update.effective_user
@@ -3822,8 +3889,9 @@ async def admin_recovery_finish_ok(update: Update, context: ContextTypes.DEFAULT
         "completed_by_admin": admin_id, "completed_by_admin_name": admin_name,
         "completed_by_admin_username": admin_username, "completed_at": now.isoformat(),
         "timestamp": now.isoformat(), "approval_time": now.isoformat(),
-        "release_at": (now + timedelta(seconds=get_leave_hold_seconds())).isoformat(),
-        "hold_seconds": get_leave_hold_seconds(),
+        "release_at": (now + timedelta(seconds=hold_secs)).isoformat(),
+        "hold_seconds": hold_secs,
+        "logout_penalty": penalty, "member_left": member_left,
         "acceptance_mode": "recovery_finish", "recovery_finish": True,
         "recovery_mail": rec.get("email", ""), "recovery_finished_at": now.isoformat(),
         "skip_recheck": True,           # لا يوجد App Password: يتحرر بعد 24 ساعة بدون فحص IMAP ثانٍ
@@ -3844,7 +3912,9 @@ async def admin_recovery_finish_ok(update: Update, context: ContextTypes.DEFAULT
     user_data["total_approved_emails"] = int(user_data.get("total_approved_emails", 0)) + 1
     pending.pop(index)
     user_data["pending_requests"] = pending
-    add_transaction(user_data, "hold", amount, f"Finished (recovery only) by admin {admin_id} - hold {get_leave_hold_hours()}h", email)
+    add_transaction(user_data, "hold", amount, f"Finished (recovery only) by admin {admin_id} - hold {hold_secs // 3600}h", email)
+    if penalty > 0:
+        add_transaction(user_data, "penalty", penalty, "Not-left penalty (half price) +24h hold", email)
     register_approval_reset(user_data)
     save_user(target_uid, user_data)
     record_admin_activity(admin_id, "accept")
@@ -3864,8 +3934,13 @@ async def admin_recovery_finish_ok(update: Update, context: ContextTypes.DEFAULT
     try:
         await context.bot.send_message(
             chat_id=target_uid,
-            text=t(target_uid, "member_account_verified_msg", email=email, amount=amount, hours=get_leave_hold_seconds() // 3600),
+            text=t(target_uid, "member_account_verified_msg", email=email, amount=amount, hours=hold_secs // 3600),
             parse_mode=ParseMode.MARKDOWN)
+        if penalty > 0:
+            await context.bot.send_message(
+                chat_id=target_uid,
+                text=t(target_uid, "leave_penalty_applied_msg", email=email, penalty=penalty),
+                parse_mode=ParseMode.MARKDOWN)
     except Exception:
         pass
     try:
@@ -3881,7 +3956,8 @@ async def admin_recovery_finish_ok(update: Update, context: ContextTypes.DEFAULT
         context.user_data.pop(k, None)
     await query.edit_message_text(
         f"✅ تم إنهاء <code>{tg_html_escape(email)}</code> ببريد الاسترداد.\n"
-        f"💰 العضو: ${amount:.2f} ({get_leave_hold_hours()} ساعة) | 👮 مكافأتك: ${bonus:.2f}",
+        f"💰 العضو: ${amount:.2f} ({hold_secs // 3600} ساعة) | 👮 مكافأتك: ${bonus:.2f}"
+        + (f"\n⚠️ لم يغادر العضو: خُصم ${penalty:.2f} (النصف) وتأخر التسليم 24 ساعة." if penalty > 0 else ""),
         parse_mode=ParseMode.HTML,
         reply_markup=kb_single(t(admin_id, "appr_btn_requests"), "admin_requests:0"))
 

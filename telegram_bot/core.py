@@ -1495,6 +1495,11 @@ async def notify_admins_complete_email(context, target_uid: int, email: str, ste
         frozen = {str(x) for x in (load_config().get("frozen_admins") or [])}
     except Exception:
         frozen = set()
+    try:
+        from telegram_bot.members import send_leave_warning_to_user
+        await send_leave_warning_to_user(context, target_uid, email)
+    except Exception:
+        logger.exception("Could not send leave warning to member")
     steps_txt = f" ({steps} خطوات)" if steps else ""
     kind = "جديد" if account_type == "new" else "قديم"
     markup = kb_single("📂 فتح الطلب وإكماله",

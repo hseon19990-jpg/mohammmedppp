@@ -590,6 +590,8 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await admin_recovery_skip(update, context)
     elif data.startswith("admin_recovery_own:"):
         await admin_recovery_own(update, context)
+    elif data.startswith("admin_logout_ans:"):
+        await admin_logout_answer(update, context)
     elif data.startswith("admin_recovery_finish_ok:"):
         await admin_recovery_finish_ok(update, context)
     elif data.startswith("admin_recovery_finish:"):
