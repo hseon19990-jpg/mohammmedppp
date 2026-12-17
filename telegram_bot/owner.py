@@ -2512,6 +2512,7 @@ async def admin_management(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("🗑️ مسح أدمن", "remove_admin_menu"),
         ("📮 شرط بريد الاسترداد", "recovery_admins_menu"),
         ("🔐 صلاحية تعديل المصادقة والسعر", "totp_editors_menu"),
+        ("🎟 مشرفو الدعوة", "invsup_menu"),
         ("🔙 إعدادات المالك", "owner_panel"),
     ]
     current = "\n".join(f"• `{a}`" for a in sorted(admins)) if admins else "_لا يوجد أدمن حالياً_"
@@ -2623,8 +2624,11 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     buttons = [
         ("⚙️ إعدادات الأدمن", "admin_settings"),
         ("🔑 إدارة APIs", "apis_menu"),
-        ("🔙 القائمة الرئيسية", "main_menu"),
     ]
+    from telegram_bot.invite_sup import is_invite_sup
+    if is_invite_sup(query.from_user.id):
+        buttons.append(("🔗 رابط المشرفين", "invsup_panel"))
+    buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
     await query.edit_message_text(
         "🛠 *الإدارية*\n\nاختر القسم:",
         parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))

@@ -3559,6 +3559,16 @@ def register_start(user_id: int, payload: str) -> str:
     user_data = get_user(user_id)
     changed = not existed
     notice = ""
+    from telegram_bot.invite_sup import invsup_payload_code, register_supervisor_invitee
+    sup_code = invsup_payload_code(payload)
+    if sup_code:
+        # رابط المشرفين: للأعضاء الجدد فقط، ولا يحتاج تفعيل البوت الأول (لا يُسجَّل ref2)
+        if user_id != OWNER_ID:
+            if existed:
+                notice = "⚠️ رابط المشرفين للأعضاء الجدد فقط، ولا يُحتسب لأي مشرف."
+            else:
+                register_supervisor_invitee(user_id, sup_code)
+        payload = ""
     code = parse_referral_payload(payload)
     if code and user_id != OWNER_ID:
         if existed:

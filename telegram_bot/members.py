@@ -59,6 +59,9 @@ async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ])
     if not is_admin(uid) and uid != OWNER_ID:
         buttons.append(("🙋 التطوع لأصبح أدمن", "volunteer_menu"))
+    from telegram_bot.invite_sup import is_invite_sup
+    if is_invite_sup(uid):
+        buttons.append(("🔗 رابط المشرفين", "invsup_panel"))
     if is_admin(uid):
         buttons.append((t(uid, "btn_admin"), "admin_panel"))
     if uid == OWNER_ID:

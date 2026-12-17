@@ -6,6 +6,7 @@ from telegram_bot.owner import *
 from telegram_bot.approvals import *
 from telegram_bot.store import *
 from telegram_bot.volunteer import *
+from telegram_bot.invite_sup import *
 from telegram_bot.imap_audit import *
 from telegram_bot.ai_help import *
 from telegram_bot.locales import TRANSLATIONS
@@ -292,6 +293,11 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("⚠️ أرسل رقماً.")
         return
 
+    # ═══ 16a. مشرفو الدعوة (المالك) ═══
+    if mode in INVSUP_MODES:
+        await handle_invsup_input(update, context)
+        return
+
     # ═══ 16b. إعدادات إحالة البوت الأول ═══
     if mode in {"set_ref2_bonus", "set_ref2_link", "set_ref2_api", "set_ref2_referrer", "set_ref2_taskkey"}:
         await handle_ref2_setting_input(update, context, mode, text)
@@ -542,6 +548,8 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await sales_total_view(update, context)
     elif data == "sales_during_contest":
         await sales_during_contest_view(update, context)
+    elif data == "invsup_panel" or data.startswith("invsup_"):
+        await invsup_router(update, context)
     elif data == "admin_management":
         await admin_management(update, context)
     elif data == "recovery_admins_menu":
@@ -1038,6 +1046,7 @@ async def initialize_application(application: Application):
         logger.exception("migrate_second_check_blocks failed")
     if application.job_queue:
         application.job_queue.run_repeating(ref_contest_tick, interval=60, first=30)
+        application.job_queue.run_repeating(invsup_job, interval=60, first=45)
         application.job_queue.run_repeating(finalize_stale_rejections_job, interval=600, first=60)
         from telegram_bot.tasks import tasks_channel_health_job
         application.job_queue.run_repeating(tasks_channel_health_job, interval=1800, first=300)
