@@ -7,6 +7,7 @@ from telegram_bot.approvals import *
 from telegram_bot.store import *
 from telegram_bot.volunteer import *
 from telegram_bot.invite_sup import *
+from telegram_bot.member_audit import *
 from telegram_bot.imap_audit import *
 from telegram_bot.ai_help import *
 from telegram_bot.locales import TRANSLATIONS
@@ -256,6 +257,8 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_balance_trace_input(update, context); return
     if step == "check_member_input":
         await handle_member_check_input(update, context); return
+    if step == MEMBER_AUDIT_STEP:
+        await handle_member_audit_input(update, context); return
     if step == "editing_field":
         await handle_edit_field_input(update, context); return
 
@@ -548,6 +551,10 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await sales_total_view(update, context)
     elif data == "sales_during_contest":
         await sales_during_contest_view(update, context)
+    elif data == "member_audit_start":
+        await member_audit_start(update, context)
+    elif data.startswith("member_audit_run:"):
+        await member_audit_rerun(update, context)
     elif data == "invsup_panel" or data.startswith("invsup_"):
         await invsup_router(update, context)
     elif data == "admin_management":
@@ -1002,6 +1009,7 @@ async def owner_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                ("📊 جميع الحسابات المقبولة", "all_accounts_section"),
                ("📈 إحصائيات المستخدمين", "owner_stats"),
                ("🔎 فحص عضو", "check_member"),
+               ("🧪 فحص آدمية الأعضاء", "member_audit_start"),
                ("🧾 تتبع رصيد عضو", "balance_trace"),
                ("🔍 فحص إيميل", "check_email_by_address"),
                ("🔐 فحص IMAP", "imap_check_menu"),

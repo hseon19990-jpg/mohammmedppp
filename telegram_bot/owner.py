@@ -1098,6 +1098,7 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("📊 جميع الحسابات المقبولة", "all_accounts_section"),
         ("📈 إحصائيات المستخدمين", "owner_stats"),
         ("🔎 فحص عضو", "check_member"),
+        ("🧪 فحص آدمية الأعضاء", "member_audit_start"),
         ("🧾 تتبع رصيد عضو", "balance_trace"),
         ("🔍 فحص إيميل", "check_email_by_address"),
         ("🔐 فحص IMAP", "imap_check_menu"),
