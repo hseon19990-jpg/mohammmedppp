@@ -201,18 +201,16 @@ async def _safe_send(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str
 
 # ==================== الأسبوع والهدية الأسبوعية ====================
 def _anchor_day(db: dict, sid) -> datetime:
-    """يوم بداية أسابيع المشرف = يوم تعيينه (بتوقيت العراق)."""
+    """يوم تعيين المشرف (بتوقيت العراق): لا تُحتسب له أسابيع بدأت قبله."""
     info = db["supervisors"].get(str(sid)) or {}
     added = parse_iso_datetime(info.get("added_at")) or datetime.now(timezone.utc)
     return datetime.strptime(_iraq_day(added), "%Y-%m-%d")
 
 
 def _week_days(db: dict, sid, any_day: str) -> List[str]:
-    """الأسبوع الخاص بالمشرف: 7 أيام متتالية تبدأ من يوم تعيينه ثم تتكرر كل 7 أيام.
-    مثال: عُيّن يوم الثلاثاء ⇒ أسبوعه من الثلاثاء إلى الاثنين التالي."""
-    anchor = _anchor_day(db, sid)
-    offset = (datetime.strptime(any_day, "%Y-%m-%d") - anchor).days
-    start = anchor + timedelta(days=7 * (offset // 7))
+    """أسبوع موحّد لكل المشرفين: من الجمعة إلى الخميس، ويبدأ غيره يوم الجمعة."""
+    day = datetime.strptime(any_day, "%Y-%m-%d")
+    start = day - timedelta(days=(day.weekday() - 4) % 7)
     return [(start + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
 
 
@@ -629,7 +627,7 @@ async def invsup_inspect_general(update: Update, context: ContextTypes.DEFAULT_T
         lines.append(f"• <code>{sid}</code> {_strip(db, int(sid), week, rows[sid], cfg, today)}\n"
                      f"   أسبوعه: {week[0][5:]} → {week[-1][5:]}\n"
                      f"   اليوم: انضم {t['joined']} | باع {t['sold']} | مقبول {t['accepted']}/{cfg['min_invites']}")
-    text = (f"1️⃣ <b>فحص عام</b>\n📅 {today} — لكل مشرف أسبوعه الخاص (يبدأ من يوم تعيينه)\n"
+    text = (f"1️⃣ <b>فحص عام</b>\n📅 {today} — الأسبوع يبدأ يوم الجمعة\n"
             "✅ مصروف  ⏳ بانتظار القبول  🔸 اليوم  ❌ فائت  ▫️ قادم\n\n"
             + ("\n".join(lines) if lines else "<i>لا يوجد مشرفون</i>"))
     await query.edit_message_text(_clip(text), parse_mode=ParseMode.HTML,

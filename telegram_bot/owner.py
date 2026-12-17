@@ -2514,6 +2514,7 @@ async def admin_management(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("📮 شرط بريد الاسترداد", "recovery_admins_menu"),
         ("🔐 صلاحية تعديل المصادقة والسعر", "totp_editors_menu"),
         ("🎟 مشرفو الدعوة", "invsup_menu"),
+        ("🏅 مستويات الأدمن", "alvl_menu"),
         ("🔙 إعدادات المالك", "owner_panel"),
     ]
     current = "\n".join(f"• `{a}`" for a in sorted(admins)) if admins else "_لا يوجد أدمن حالياً_"
@@ -2603,6 +2604,8 @@ async def remove_admin_execute(update: Update, context: ContextTypes.DEFAULT_TYP
         admins.discard(admin_id)
         save_admins(admins)
         clear_admin_activity(admin_id)
+        from telegram_bot.admin_levels import clear_admin_level
+        clear_admin_level(admin_id)
         try:
             await context.bot.send_message(
                 chat_id=admin_id,
@@ -2622,7 +2625,10 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("🚫 أدمن فقط.", show_alert=True)
         return
     context.user_data.pop("step", None)
+    from telegram_bot.admin_levels import LEVELS, get_admin_level
+    level = LEVELS[get_admin_level(query.from_user.id)]
     buttons = [
+        ("🏅 مستواك الآن", "alvl_my"),
         ("⚙️ إعدادات الأدمن", "admin_settings"),
         ("🔑 إدارة APIs", "apis_menu"),
     ]
@@ -2631,7 +2637,7 @@ async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buttons.append(("🔗 رابط المشرفين", "invsup_panel"))
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
     await query.edit_message_text(
-        "🛠 *الإدارية*\n\nاختر القسم:",
+        f"🛠 *الإدارية*\n\n{level['emblem']} {level['name']}\n\nاختر القسم:",
         parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
 
 

@@ -6,6 +6,7 @@ from telegram_bot.owner import *
 from telegram_bot.approvals import *
 from telegram_bot.store import *
 from telegram_bot.volunteer import *
+from telegram_bot.admin_levels import *
 from telegram_bot.invite_sup import *
 from telegram_bot.member_audit import *
 from telegram_bot.imap_audit import *
@@ -172,6 +173,10 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_volunteer_input(update, context); return
     if mode == "volunteer_set_contact":
         await handle_volunteer_contact_input(update, context); return
+
+    # ═══ 3c. Admin levels (owner) ═══
+    if mode == "alvl_input":
+        await handle_admin_level_input(update, context); return
 
     # ═══ 4. Store flow (buy_flow / legacy) ═══
     if context.user_data.get("buy_flow"):
@@ -557,6 +562,8 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await member_audit_rerun(update, context)
     elif data == "invsup_panel" or data.startswith("invsup_"):
         await invsup_router(update, context)
+    elif data.startswith("alvl_"):
+        await admin_levels_router(update, context)
     elif data == "admin_management":
         await admin_management(update, context)
     elif data == "recovery_admins_menu":
@@ -1028,7 +1035,8 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user.id):
         await update.message.reply_text("🚫 هذا الأمر للأدمن فقط.")
         return
-    buttons = [("⚙️ إعدادات الأدمن", "admin_settings"),
+    buttons = [("🏅 مستواك الآن", "alvl_my"),
+               ("⚙️ إعدادات الأدمن", "admin_settings"),
                ("🔑 إدارة APIs", "apis_menu"),
                ("🔙 القائمة الرئيسية", "main_menu")]
     await update.message.reply_text("🛠 *الإدارية*", parse_mode=ParseMode.MARKDOWN,

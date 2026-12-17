@@ -1952,6 +1952,8 @@ async def _remove_inactive_admin(context, admin_id: int):
                         "Admin removed due to 48h inactivity")
         save_user(admin_id, admin_data)
     clear_admin_activity(admin_id)
+    from telegram_bot.admin_levels import clear_admin_level
+    clear_admin_level(admin_id)
     try:
         await context.bot.send_message(
             chat_id=admin_id,
@@ -2087,13 +2089,16 @@ async def restore_leave_checks(application: Application):
     # NEW: فحص عدم نشاط الأدمن كل ساعة
     application.job_queue.run_repeating(admin_inactivity_check_job, interval=3600,
                                         first=600, name="admin_inactivity_check")
+    from telegram_bot.admin_levels import admin_salary_job, JOB_SECONDS
+    application.job_queue.run_repeating(admin_salary_job, interval=JOB_SECONDS,
+                                        first=60, name="admin_salary")
     logger.info("Restore complete.")
 
 
 async def daily_backup_job(context: ContextTypes.DEFAULT_TYPE):
     try:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        for source_name in ("users.json", "config.json", "admins.json", "admin_activity.json"):
+        for source_name in ("users.json", "config.json", "admins.json", "admin_activity.json", "admin_salary.json"):
             source = DATA_DIR / source_name
             if source.exists():
                 shutil.copy2(source, BACKUP_DIR / f"{source.stem}_{stamp}.json")
