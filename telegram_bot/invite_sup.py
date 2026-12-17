@@ -20,7 +20,6 @@ INVITE_SUP_DB = DATA_DIR / "invite_supervisors.json"
 INVSUP_PAYLOAD_PREFIX = "SUP_"
 INVSUP_LOOKBACK_DAYS = 14          # أقدم يوم ننتظر فيه قبول الإيميلات
 INVSUP_MODES = {"invsup_add", "invsup_min", "invsup_reward", "invsup_weekly"}
-WEEK_START_WEEKDAY = 5             # بداية الأسبوع: السبت (الاثنين=0 ... الأحد=6). غيّرها هنا عند الحاجة
 INSPECT_DAYS = 30                  # نافذة الفحص المفصّل
 
 
@@ -201,9 +200,19 @@ async def _safe_send(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str
 
 
 # ==================== الأسبوع والهدية الأسبوعية ====================
-def _week_days(any_day: str) -> List[str]:
-    d = datetime.strptime(any_day, "%Y-%m-%d")
-    start = d - timedelta(days=(d.weekday() - WEEK_START_WEEKDAY) % 7)
+def _anchor_day(db: dict, sid) -> datetime:
+    """يوم بداية أسابيع المشرف = يوم تعيينه (بتوقيت العراق)."""
+    info = db["supervisors"].get(str(sid)) or {}
+    added = parse_iso_datetime(info.get("added_at")) or datetime.now(timezone.utc)
+    return datetime.strptime(_iraq_day(added), "%Y-%m-%d")
+
+
+def _week_days(db: dict, sid, any_day: str) -> List[str]:
+    """الأسبوع الخاص بالمشرف: 7 أيام متتالية تبدأ من يوم تعيينه ثم تتكرر كل 7 أيام.
+    مثال: عُيّن يوم الثلاثاء ⇒ أسبوعه من الثلاثاء إلى الاثنين التالي."""
+    anchor = _anchor_day(db, sid)
+    offset = (datetime.strptime(any_day, "%Y-%m-%d") - anchor).days
+    start = anchor + timedelta(days=7 * (offset // 7))
     return [(start + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
 
 
@@ -220,9 +229,12 @@ def _weekly_requests(db: dict, cfg: dict, today: str, now: datetime) -> List[Tup
     out = []
     if cfg["weekly_gift"] <= 0:
         return out
-    weeks = {tuple(_week_days(_iraq_day(now - timedelta(days=7 * i)))) for i in range(5)}
     for sid in db["supervisors"]:
+        weeks = {tuple(_week_days(db, sid, _iraq_day(now - timedelta(days=7 * i)))) for i in range(5)}
+        anchor = _anchor_day(db, sid).strftime("%Y-%m-%d")
         for days in sorted(weeks):
+            if days[0] < anchor:
+                continue
             key = days[0]
             if db["weekly"].get(sid, {}).get(key) or not _week_complete(db, int(sid), list(days)):
                 continue
@@ -610,13 +622,14 @@ async def invsup_inspect_general(update: Update, context: ContextTypes.DEFAULT_T
     today, window, rows, dirty = _inspect_data(db, cfg)
     if dirty:
         _invsup_save(db)
-    week = _week_days(today)
     lines = []
     for sid in sorted(rows, key=lambda s: (-rows[s][today]["accepted"], int(s))):
         t = rows[sid][today]
+        week = _week_days(db, sid, today)
         lines.append(f"• <code>{sid}</code> {_strip(db, int(sid), week, rows[sid], cfg, today)}\n"
+                     f"   أسبوعه: {week[0][5:]} → {week[-1][5:]}\n"
                      f"   اليوم: انضم {t['joined']} | باع {t['sold']} | مقبول {t['accepted']}/{cfg['min_invites']}")
-    text = (f"1️⃣ <b>فحص عام</b>\n📅 {today} — الأسبوع {_week_label(week)}\n"
+    text = (f"1️⃣ <b>فحص عام</b>\n📅 {today} — لكل مشرف أسبوعه الخاص (يبدأ من يوم تعيينه)\n"
             "✅ مصروف  ⏳ بانتظار القبول  🔸 اليوم  ❌ فائت  ▫️ قادم\n\n"
             + ("\n".join(lines) if lines else "<i>لا يوجد مشرفون</i>"))
     await query.edit_message_text(_clip(text), parse_mode=ParseMode.HTML,
@@ -683,7 +696,7 @@ async def invsup_inspect_person(update: Update, context: ContextTypes.DEFAULT_TY
         _invsup_save(db)
     per_day = rows[sid]
     info = db["supervisors"][sid]
-    week = _week_days(today)
+    week = _week_days(db, sid, today)
     day_lines = []
     for d in reversed(window[-14:]):
         s = per_day[d]
@@ -712,7 +725,7 @@ async def invsup_inspect_person(update: Update, context: ContextTypes.DEFAULT_TY
         f"🗓 عُيّن: {str(info.get('added_at', ''))[:10]}\n"
         f"🏦 مجموع الأرباح اليومية: <b>${sum(float(p.get('amount', 0)) for p in all_paid.values()):.2f}</b> "
         f"({len(all_paid)} يوم)\n"
-        f"📆 الأسبوع {_week_label(week)}:\n{_strip(db, int(sid), week, per_day, cfg, today)}  "
+        f"📆 أسبوعه الحالي {_week_label(week)}:\n{_strip(db, int(sid), week, per_day, cfg, today)}  "
         f"({sum(1 for d in week if _paid(db, int(sid), d))}/7)\n\n"
         f"<b>الأيام (آخر 14):</b>\n" + ("\n".join(day_lines) or "—") + "\n\n"
         f"<b>الهدايا الأسبوعية:</b>\n" + ("\n".join(gift_lines) or "—") + "\n\n"
