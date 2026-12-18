@@ -265,6 +265,12 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_member_check_input(update, context); return
     if step == MEMBER_AUDIT_STEP:
         await handle_member_audit_input(update, context); return
+    if step == "rg_inspect_input":
+        from telegram_bot.referral_guard import handle_rg_inspect_input
+        await handle_rg_inspect_input(update, context); return
+    if step == "rg_refund_input":
+        from telegram_bot.referral_guard import handle_rg_refund_input
+        await handle_rg_refund_input(update, context); return
     if step == "editing_field":
         await handle_edit_field_input(update, context); return
 
@@ -329,6 +335,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # نسجّل المستخدم والإحالة قبل بوابة القنوات حتى لا يضيع الكود.
     payload = context.args[0] if context.args and context.args[0] else ""
     notice = register_start(update.effective_user.id, payload)
+    from telegram_bot.referral_guard import rg_on_start
+    await rg_on_start(update, context)
     if not await check_forced_channel(update, context):
         return
     clear_edit_state(context)
@@ -360,10 +368,18 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not await maintenance_access_allowed(update):
         return
+    if data.startswith(("rg_e:", "rg_d:")):
+        from telegram_bot.referral_guard import rg_member_callback
+        await rg_member_callback(update, context)
+        return
     await query.answer()
     if not await check_forced_channel(update, context):
         return
 
+    if data.startswith("rg_"):
+        from telegram_bot.referral_guard import rg_router
+        await rg_router(update, context)
+        return
     if data == "main_menu":
         await main_menu(update, context)
     elif data == "language_menu":
@@ -887,7 +903,9 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data in {"set_ref2_bonus", "set_ref2_link", "set_ref2_api", "set_ref2_referrer", "set_ref2_taskkey"}:
         await set_ref2_setting(update, context)
     elif data == "ref2_verify":
-        await ref2_verify(update, context)
+        from telegram_bot.referral_guard import rg_process_start
+        if not await rg_process_start(update, context):
+            await main_menu(update, context)
     elif data in ("rc_ban_start", "rc_unban_start"):
         await rc_ban_start(update, context)
     elif data == "rc_menu":
@@ -1028,6 +1046,7 @@ async def owner_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                ("🔍 فحص إيميل", "check_email_by_address"),
                ("🔐 فحص IMAP", "imap_check_menu"),
                ("🔗 نظام الإحالة", "referral_settings"),
+               ("🛡 حماية الإحالات والنجوم", "rg_panel"),
                ("💰 خصم/منح نقاط", "points_management"),
                ("🔙 القائمة الرئيسية", "main_menu")]
     await update.message.reply_text("⚙️ *لوحة تحكم المالك*", parse_mode=ParseMode.MARKDOWN,
@@ -1072,6 +1091,8 @@ async def initialize_application(application: Application):
         application.job_queue.run_repeating(invsup_job, interval=60, first=45)
         application.job_queue.run_repeating(finalize_stale_rejections_job, interval=600, first=60)
         from telegram_bot.tasks import tasks_channel_health_job
+        from telegram_bot.referral_guard import rg_admin_check_job
+        application.job_queue.run_repeating(rg_admin_check_job, interval=600, first=120)
         application.job_queue.run_repeating(tasks_channel_health_job, interval=1800, first=300)
         from telegram_bot.tasks import tasks_leave_check_job, topup_refund_job
         application.job_queue.run_repeating(tasks_leave_check_job, interval=1800, first=600)
@@ -1117,6 +1138,14 @@ def main():
     from telegram.ext import ChatMemberHandler
     from telegram_bot.tasks import task_my_chat_member
     from telegram_bot.tasks import task_chat_member
+    from telegram_bot.referral_guard import rg_my_chat_member
+    from telegram_bot.tasks import topup_precheckout, topup_successful_payment
+    from telegram.ext import PreCheckoutQueryHandler
+    # حذف القناة الإجبارية تلقائياً عند إزالة البوت من الإشراف (group=1 كي لا يتعارض مع معالج الحملات)
+    app.add_handler(ChatMemberHandler(rg_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER), group=1)
+    # دفع النجوم داخل البوت (فاتورة XTR) — بدونهما لا يكتمل الدفع ولا يمكن إرجاعه لاحقاً
+    app.add_handler(PreCheckoutQueryHandler(topup_precheckout))
+    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, topup_successful_payment))
     app.add_handler(ChatMemberHandler(task_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(task_chat_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(router))

@@ -38,13 +38,15 @@ def forced_channels_panel_text(channels: List[dict]) -> str:
     else:
         listing = "لا توجد قنوات."
     return (f"📢 *القنوات الإجبارية* ({len(channels)}/{MAX_FORCED_CHANNELS})\n\n{listing}\n\n"
-            "كل الأعضاء (عدا المالك) يجب أن ينضموا لكل هذه القنوات.")
+            "كل الأعضاء (عدا المالك) يجب أن ينضموا لكل هذه القنوات.\n"
+            "⚠️ يجب أن يبقى البوت مشرفاً في كل قناة، وعند إزالته تُحذف القناة تلقائياً.")
 
 
 def forced_channels_panel_keyboard(channels: List[dict]) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(f"🗑 حذف {item['channel']}", callback_data=f"remove_channel:{i}")]
             for i, item in enumerate(channels)]
     rows.append([InlineKeyboardButton("➕ إضافة قناة", callback_data="add_forced_channel")])
+    rows.append([InlineKeyboardButton("📊 فحص الاشتراك الإجباري", callback_data="rg_forced_stats")])
     rows.append([InlineKeyboardButton("🔙 إعدادات المالك", callback_data="owner_panel")])
     return InlineKeyboardMarkup(rows)
 
@@ -417,6 +419,10 @@ async def tg_lion_confirm_order(update: Update, context: ContextTypes.DEFAULT_TY
             return
         user = update.effective_user
         user_data = get_user(user.id)
+        _frozen = get_points_freeze_message(user_data)
+        if _frozen:
+            await query.edit_message_text(_frozen, parse_mode=ParseMode.HTML)
+            return
         total_cents = country["price_cents"]
         if spendable_balance_cents(user_data) < total_cents:
             await query.edit_message_text(
@@ -709,6 +715,11 @@ async def crypto_amount_input(update: Update, context: ContextTypes.DEFAULT_TYPE
         await update.message.reply_text(f"⚠️ الحد الأدنى ${info['min']:.2f}.")
         return True
     user_data = get_user(uid)
+    _frozen = get_points_freeze_message(user_data)
+    if _frozen:
+        context.user_data.pop("crypto_withdraw", None)
+        await update.message.reply_text(_frozen, parse_mode=ParseMode.HTML)
+        return True
     balance = spendable_balance_cents(user_data) / 100
     total_deduct = round(amount + info["fee"], 2)
     if balance < total_deduct:
@@ -916,6 +927,11 @@ async def master_quantity_input(update: Update, context: ContextTypes.DEFAULT_TY
     total = round(subtotal + info["fee"], 2)
 
     user_data = get_user(uid)
+    _frozen = get_points_freeze_message(user_data)
+    if _frozen:
+        context.user_data.pop("master_balance", None)
+        await update.message.reply_text(_frozen, parse_mode=ParseMode.HTML)
+        return True
     if spendable_balance_cents(user_data) < money_to_cents(total):
         await update.message.reply_text(
             f"❌ رصيدك غير كافٍ.\n"
@@ -1476,6 +1492,16 @@ async def _finalize_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE,
     if user_data is None:
         user_data = get_user(user_id)
 
+    _frozen = get_points_freeze_message(user_data)
+    if _frozen:
+        await update.effective_message.reply_text(_frozen, parse_mode=ParseMode.HTML)
+        if from_flow:
+            context.user_data.pop("buy_flow", None)
+        else:
+            PENDING_PURCHASES.pop(user_id, None)
+            save_pending_purchases()
+        return
+
     if spendable_balance_cents(user_data) < total_cents:
         await update.effective_message.reply_text(
             "❌ رصيدك غير كافٍ.",
@@ -1709,6 +1735,11 @@ async def referral_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         referral_code = generate_referral_code()
         user_data["referral_code"] = referral_code
         save_user(user_id, user_data)
+        try:
+            from telegram_bot.referral_guard import index_code
+            index_code(referral_code, user_id)
+        except Exception:
+            logger.exception("Could not index referral code")
     bot_username = (await context.bot.get_me()).username
     link = referral_link(bot_username, referral_code)
     config = load_config()
@@ -1716,7 +1747,8 @@ async def referral_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = (f"🔗 *رابط الإحالة*\n\n"
            f"📊 *إحصائياتك:*\n💰 المكافآت: ${float(user_data.get('referral_earnings', 0.0)):.2f}\n"
            f"👥 عدد الإحالات: {user_data.get('total_referrals', 0)}\n\n"
-           f"شارك رابط إحالتك واجعل العضو يكمل العمليات المطلوبة لتحصل على *${bonus:.2f}* "
+           f"شارك رابط إحالتك. يحصل العضو الجديد على: Start ← الانضمام للقنوات ← Start ← "
+           f"تحقق الإيموجي ← Start ← تحقق الأرقام ← Start أخيرة، وعندها تحصل على *${bonus:.2f}* "
            f"عن كل شخص:\n`{link}`")
     buttons = [("📋 نسخ رابط الإحالة", f"copy_referral:{referral_code}")]
     if get_ref_contest().get("active"):
@@ -3619,14 +3651,13 @@ async def show_ref2_activation(update: Update, context: ContextTypes.DEFAULT_TYP
 
 
 async def process_pending_referrals(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """يُستدعى بعد اجتياز بوابة القنوات. يعيد True إن عرض شاشة بدل القائمة الرئيسية."""
-    user_id = update.effective_user.id
-    user_data = get_user(user_id)
-    ref2 = user_data.get("ref2")
-    if isinstance(ref2, dict) and ref2.get("status") == "pending":
-        await show_ref2_activation(update, context)
-        return True
-    return False
+    """يُستدعى بعد اجتياز بوابة القنوات. يعيد True إن عرض شاشة بدل القائمة الرئيسية.
+
+    رابط إحالة العضو: Start ← قنوات ← Start ← تحقق إيموجي ← Start ← تحقق أرقام ← Start أخيرة.
+    رابط المالك أو يوزر البوت المباشر لا يمر بأي تحقق (انظر referral_guard).
+    """
+    from telegram_bot.referral_guard import rg_process_start
+    return await rg_process_start(update, context)
 
 
 # ==================== رشق لكل شيء (خدمات بوت الرشق) ====================
@@ -3862,7 +3893,7 @@ async def _credit_ref2_referrer(context: ContextTypes.DEFAULT_TYPE, user_id: int
     try:
         await context.bot.send_message(
             chat_id=referrer_id,
-            text=(f"🎉 *إحالة جديدة مكتملة!*\n\nفعّل المستخدم `{user_id}` البوت الأول وانضم للقنوات."
+            text=(f"🎉 *إحالة جديدة مكتملة!*\n\nأكمل المستخدم `{user_id}` الانضمام والتحقق عبر رابطك."
                   + (f"\n💰 حصلت على ${bonus:.2f}" if bonus > 0 else "")),
             parse_mode=ParseMode.MARKDOWN)
     except Exception:

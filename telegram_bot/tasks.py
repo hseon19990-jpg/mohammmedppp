@@ -877,6 +877,11 @@ async def topup_successful_payment(update: Update, context: ContextTypes.DEFAULT
     user_data["topup_charge_ids"] = (seen + [charge_id])[-300:]
     _apply_credit(user_data, stars * TASK_STAR_CENTS, f"Top-up {stars} stars (in-bot)")
     save_user(uid, user_data)
+    try:
+        from telegram_bot.referral_guard import record_topup_payment
+        record_topup_payment(uid, charge_id, stars)
+    except Exception:
+        logger.exception("Could not record top-up payment for refunds")
     await update.message.reply_text(
         f"✅ وصلت دفعتك: {stars} نجمة. أُضيف <b>${stars * TASK_STAR_CENTS / 100:.2f}</b> إلى رصيدك.\n"
         f"💰 رصيدك: <b>{_balance_text(uid)}</b>",

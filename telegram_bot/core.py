@@ -1653,7 +1653,20 @@ def get_active_restriction_message(user_data: dict) -> Optional[str]:
             f"<i>لا يمكنك إضافة إيميلات أو سحب الأرباح خلال هذه الفترة.</i>")
 
 
+def get_points_freeze_message(user_data: dict) -> Optional[str]:
+    """تقييد النقاط بسبب رشق الإحالات: لا إشعار عند التقييد، والرسالة تظهر فقط عند محاولة الصرف."""
+    info = user_data.get("points_frozen")
+    if not (isinstance(info, dict) and info):
+        return None
+    return ("🚫 <b>تم رفض العملية</b>\n\n"
+            "لقد لاحظنا عملية رشق في الإحالات، لذلك لا يمكنك استخدام النقاط حالياً.\n"
+            "<i>تواصل مع المالك لمراجعة حسابك.</i>")
+
+
 def get_any_restriction_message(user_data: dict) -> Optional[str]:
+    freeze_msg = get_points_freeze_message(user_data)
+    if freeze_msg:
+        return freeze_msg
     ban_msg = get_active_ban_message(user_data)
     if ban_msg:
         return ban_msg
@@ -2714,6 +2727,12 @@ async def check_forced_channel(update: Update, context: ContextTypes.DEFAULT_TYP
             failed = True
             logger.warning("Forced-channel check failed for %s on %s: %s", user_id, item["channel"], exc)
         campaign = item.get("_campaign")
+        if campaign is None and not failed:
+            try:
+                from telegram_bot.referral_guard import record_forced_seen
+                record_forced_seen(str(item["channel"]), user_id, bool(joined))
+            except Exception:
+                logger.exception("Forced-channel stats failed")
         if campaign is not None:
             # قناة مدفوعة: لا نحجب العضو إن تعذر الفحص (مثلاً فقد البوت الإشراف)
             if failed:

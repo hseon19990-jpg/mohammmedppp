@@ -1103,6 +1103,7 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("🔍 فحص إيميل", "check_email_by_address"),
         ("🔐 فحص IMAP", "imap_check_menu"),
         ("🔗 نظام الإحالة", "referral_settings"),
+        ("🛡 حماية الإحالات والنجوم", "rg_panel"),
         ("📱 الأرقام", "numbers_browse"),
         ("💰 خصم/منح نقاط", "points_management"),
         ("🔙 القائمة الرئيسية", "main_menu")
