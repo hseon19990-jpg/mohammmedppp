@@ -11,13 +11,8 @@ import re
 from telegram import LabeledPrice
 
 from telegram_bot.core import *
-from telegram_bot.store import (
-    _fetch_partner_status_sync, _is_new_in_partner, _partner_conditions_missing,
-    build_partner_link, normalize_partner_api_url, get_task_link_key,
-)
 
 # ─── الأسعار (بالألف من الدولار: 10 = 0.01$) ───
-TASK_ACTIVATE_MILLI = 10        # مهمة التفعيل: 0.01$
 TASK_JOIN_MILLI = 4             # كل قناة ينضم لها العضو: 0.004$
 TASK_MEMBER_PRICE_MILLI = 5     # سعر كل عضو لصاحب القناة: 0.005$
 TASK_MIN_MEMBERS = 50
@@ -133,7 +128,6 @@ async def tasks_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"💰 رصيدك: <b>{_balance_text(uid)}</b>"
     )
     await _show(update, context, text, [
-        (f"🚀 مهمة تفعيل ارشقلي (+{_usd(TASK_ACTIVATE_MILLI)})", "tasks_activate"),
         (f"📢 الانضمام بالقنوات (+{_usd(TASK_JOIN_MILLI)} لكل قناة)", "tasks_join"),
         ("➕ إضافة قناتي", "tasks_addch"),
         ("🔒 الاشتراك الإجباري", "tasks_forced"),
@@ -141,88 +135,6 @@ async def tasks_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("💳 شحن نقاط", "tasks_topup"),
         ("🔙 القائمة الرئيسية", "main_menu"),
     ])
-
-
-# ==================== مهمة تفعيل ارشقلي ====================
-async def tasks_activate(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    user_data = get_user(uid)
-    act = user_data.get("task_activate")
-    if not isinstance(act, dict):
-        act = {}
-    if act.get("status") == "paid":
-        await _show(update, context, "✅ أنجزت هذه المهمة من قبل وحصلت على مكافأتها.",
-                    [_back_tasks()])
-        return
-    if act.get("status") == "invalid":
-        await _show(update, context,
-                    "⚠️ هذه المهمة للأعضاء الجدد في ارشقلي فقط، ولا تنطبق على حسابك لأنك مسجّل فيه من قبل.",
-                    [_back_tasks()])
-        return
-    link = build_partner_link(load_config(), uid)
-    if not link:
-        await _show(update, context, "⚠️ المهمة غير متاحة حالياً.", [_back_tasks()])
-        return
-    if act.get("status") != "pending":
-        act = {"status": "pending", "started_at": datetime.now(timezone.utc).isoformat()}
-        user_data["task_activate"] = act
-        save_user(uid, user_data)
-    text = (
-        f"🚀 <b>مهمة تفعيل ارشقلي</b>\n\n"
-        f"المكافأة: <b>{_usd(TASK_ACTIVATE_MILLI)}</b>\n\n"
-        "1) افتح ارشقلي من الزر أدناه واضغط Start\n"
-        "2) أكمل الاشتراك الإجباري والتحقق هناك\n"
-        "3) عد واضغط «تحققت»\n\n"
-        "⚠️ للأعضاء الجدد فقط: من سبق أن فتح ارشقلي لا تُحتسب له المهمة."
-    )
-    await _show(update, context, text, [
-        InlineKeyboardButton("🚀 فتح ارشقلي", url=link),
-        ("✅ تحققت", "tasks_activate_verify"),
-        _back_tasks(),
-    ])
-
-
-async def tasks_activate_verify(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    user_data = get_user(uid)
-    act = user_data.get("task_activate")
-    if not isinstance(act, dict) or act.get("status") != "pending":
-        await _alert(update, "ابدأ المهمة أولاً من زر «مهمة تفعيل».")
-        return
-    try:
-        await update.callback_query.answer("⏳ جاري التحقق...")
-    except Exception:
-        pass
-    status = await asyncio.to_thread(_fetch_partner_status_sync, uid)
-    if status is None:
-        await _alert(update, "⚠️ تعذر الاتصال بارشقلي الآن، حاول بعد قليل.")
-        return
-    if not status.get("started"):
-        await _alert(update, "لم نجد تفعيلاً بعد. افتح ارشقلي من الزر واضغط Start ثم عد.")
-        return
-    if not _is_new_in_partner(status, act):
-        fresh = get_user(uid)
-        if isinstance(fresh.get("task_activate"), dict) and fresh["task_activate"].get("status") == "pending":
-            fresh["task_activate"]["status"] = "invalid"
-            save_user(uid, fresh)
-        await _show(update, context,
-                    "⚠️ كنت مسجلاً في ارشقلي من قبل، لذلك لا تُحتسب هذه المهمة.", [_back_tasks()])
-        return
-    missing = _partner_conditions_missing(status)
-    if missing:
-        await _alert(update, "⚠️ " + missing)
-        return
-    # الدفع مرة واحدة: نحفظ الحالة «مدفوع» قبل أي انتظار آخر.
-    fresh = get_user(uid)
-    cur = fresh.get("task_activate")
-    if not isinstance(cur, dict) or cur.get("status") != "pending":
-        return
-    cur.update({"status": "paid", "paid_at": datetime.now(timezone.utc).isoformat()})
-    fresh["task_activate"] = cur
-    save_user(uid, fresh)
-    credit_task_milli(uid, TASK_ACTIVATE_MILLI, "Task: activate Arshqli bot")
-    await _show(update, context, f"🎉 تم التحقق! أُضيفت لك مكافأة <b>{_usd(TASK_ACTIVATE_MILLI)}</b>.",
-                [_back_tasks()])
 
 
 # ==================== الانضمام بالقنوات ====================
@@ -711,90 +623,6 @@ async def tasks_leave_check_job(context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==================== شحن النقاط (داخل ارشقلي) ====================
-def _strat_bot_base() -> str:
-    link = build_partner_link(load_config())
-    m = re.search(r"t\.me/([A-Za-z0-9_]+)", link or "")
-    return f"https://t.me/{m.group(1)}" if m else ""
-
-
-def _topup_api_sync(path: str, params: dict, timeout: int = 15) -> Optional[dict]:
-    api = normalize_partner_api_url(str(load_config().get("ref2_api_url") or ""))
-    key = get_task_link_key()
-    if not api or not key:
-        return None
-    query = urllib.parse.urlencode(params)
-    request = urllib.request.Request(
-        f"{api}{path}?{query}",
-        headers={"X-Partner-Key": key, "Accept": "application/json",
-                 "User-Agent": "mohammmedppp-bot"})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read(65536).decode("utf-8"))
-    except Exception as exc:
-        logger.warning("Top-up request failed (%s)", type(exc).__name__)
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-async def claim_topups(context: ContextTypes.DEFAULT_TYPE, uid: int) -> int:
-    """يجلب دفعات النجوم الجديدة من ارشقلي ويضيفها للرصيد. يعيد النجوم المضافة، أو -1 عند تعذر الاتصال."""
-    listing = await asyncio.to_thread(_topup_api_sync, "/partner/topups", {"uid": uid})
-    if listing is None or not isinstance(listing.get("topups"), list):
-        return -1
-    items = [t for t in listing["topups"] if isinstance(t, dict) and str(t.get("id", "")).isdigit()]
-    if not items:
-        return 0
-    # بلا انتظار من قراءة المستخدم حتى حفظه، فلا تُضاف الدفعة مرتين.
-    user_data = get_user(uid)
-    seen = [int(x) for x in (user_data.get("topup_ids") or [])]
-    refunded_ids = {int(x) for x in (user_data.get("topup_refund_ids") or [])}
-    new = [t for t in items if int(t["id"]) not in seen and int(t["id"]) not in refunded_ids]
-    stars = sum(max(0, int(t.get("stars", 0))) for t in new)
-    if new:
-        user_data["topup_ids"] = (seen + [int(t["id"]) for t in new])[-300:]
-        _apply_credit(user_data, stars * TASK_STAR_CENTS, f"Top-up {stars} stars via Arshqli")
-        save_user(uid, user_data)
-    ids = ",".join(str(int(t["id"])) for t in items)
-    await asyncio.to_thread(_topup_api_sync, "/partner/topup-ack", {"uid": uid, "ids": ids})
-    return stars
-
-async def topup_refund_job(context: ContextTypes.DEFAULT_TYPE):
-    """يسحب من الرصيد ما استُرجعت نجومه في ارشقلي (بقدر ما يتوفر في الرصيد)."""
-    listing = await asyncio.to_thread(_topup_api_sync, "/partner/topup-refunds", {})
-    if not listing or not isinstance(listing.get("refunds"), list):
-        return
-    done = []
-    for item in listing["refunds"]:
-        try:
-            tid, uid, stars = int(item["id"]), int(item["uid"]), int(item["stars"])
-        except (KeyError, ValueError, TypeError):
-            continue
-        user_data = get_user(uid)
-        credited = tid in {int(x) for x in (user_data.get("topup_ids") or [])}
-        marked = {int(x) for x in (user_data.get("topup_refund_ids") or [])}
-        if tid not in marked:
-            taken = 0
-            if credited:
-                available = money_to_cents(user_data.get("balance", 0))
-                taken = min(available, stars * TASK_STAR_CENTS)
-                user_data["balance"] = cents_to_money(available - taken)
-                if taken > 0:
-                    add_transaction(user_data, "debit", taken / 100, f"Top-up refunded ({stars} stars)")
-            user_data["topup_refund_ids"] = (list(marked) + [tid])[-300:]
-            save_user(uid, user_data)
-            if taken > 0:
-                try:
-                    await context.bot.send_message(
-                        uid, f"↩️ استُرجعت نجومك في ارشقلي، فخُصم ${taken / 100:.2f} من رصيدك هنا.")
-                except Exception:
-                    pass
-        done.append(str(tid))
-    if done:
-        await asyncio.to_thread(_topup_api_sync, "/partner/topup-ack",
-                                {"kind": "refund", "ids": ",".join(done)})
-
-
-
 async def tasks_topup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "💳 <b>شحن نقاط</b>\n\n"
@@ -1039,10 +867,6 @@ async def tasks_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = update.callback_query.data
     if data == "tasks_menu":
         await tasks_menu(update, context)
-    elif data == "tasks_activate":
-        await tasks_activate(update, context)
-    elif data == "tasks_activate_verify":
-        await tasks_activate_verify(update, context)
     elif data == "tasks_join":
         await tasks_join(update, context)
     elif data.startswith("tasks_join_ok:"):

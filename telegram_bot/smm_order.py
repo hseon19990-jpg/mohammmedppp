@@ -1,6 +1,6 @@
 """طلب خدمات الرشق من قسم «رشق لكل شيء»: الكمية ← الرابط ← السعر ← الدفع ← التنفيذ.
 
-التنفيذ يتم في بوت الرشق (ارشقلي) عبر نقطة API، والسعر يُحسب هناك بالنجوم
+التنفيذ مباشرة على موقع الرشق من هذا البوت (smm_local)، والسعر يُحسب بالنجوم
 (كل نجمة = 0.01$) ثم يُخصم من رصيد العضو هنا بالدولار.
 """
 
@@ -9,11 +9,9 @@ import secrets
 
 from telegram_bot.core import *
 from telegram_bot.tasks import (
-    _show, _alert, _topup_api_sync, _apply_credit, _balance_text, TASK_STAR_CENTS,
+    _show, _alert, _apply_credit, _balance_text, TASK_STAR_CENTS,
 )
-
-SMM_ORDER_TIMEOUT = 45
-SMM_ORDER_ATTEMPTS = 3
+from telegram_bot.smm_local import quote as smm_quote, place_order as smm_place_order
 
 
 def _price_text(stars: int) -> str:
@@ -48,10 +46,13 @@ async def smm_buy_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "min": int(found.get("min") or 0), "max": int(found.get("max") or 0),
         "back": back,
     }
+    desc = str(found.get("desc") or "").strip()
     await _show(
         update, context,
         f"🔹 <b>{html.escape(str(found.get('name')))}</b>\n\n"
-        f"📉 الحد الأدنى: {found.get('min')}\n📈 الحد الأعلى: {found.get('max')}\n\n"
+        + (f"📝 {html.escape(desc)}\n\n" if desc else "")
+        + f"📉 الحد الأدنى: {found.get('min')}\n📈 الحد الأعلى: {found.get('max')}\n"
+        f"💰 السعر: ${float(found.get('usd_per_1000') or 0):g} لكل 1000\n\n"
         "✏️ أرسل الكمية المطلوبة:",
         [("🔙 رجوع", back)])
 
@@ -70,11 +71,7 @@ async def smm_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await reply(f"⚠️ أرسل رقماً من {flow['min']} إلى {flow['max']}.")
             return True
         qty = int(text)
-        quote = await asyncio.to_thread(_topup_api_sync, "/partner/smm-quote",
-                                        {"svc": flow["svc"], "qty": qty})
-        if quote is None:
-            await reply("⚠️ تعذر الاتصال بالخدمة الآن، حاول بعد قليل.")
-            return True
+        quote = smm_quote(flow["svc"], qty)
         if not quote.get("ok"):
             await reply("⚠️ تعذر حساب السعر لهذه الكمية. جرّب كمية أخرى.")
             return True
@@ -127,14 +124,8 @@ async def smm_buy_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ref = f"eb{uid}-{int(time.time())}-{secrets.token_hex(3)}"
     await _show(update, context, "⏳ جاري تنفيذ طلبك...", [])
 
-    params = {"ref": ref, "svc": flow["svc"], "qty": flow["qty"], "link": flow["link"],
-              "stars": flow["stars"], "uid": uid}
-    result = None
-    for attempt in range(SMM_ORDER_ATTEMPTS):
-        result = await asyncio.to_thread(_topup_api_sync, "/partner/smm-order", params, SMM_ORDER_TIMEOUT)
-        if result is not None and result.get("status") != "processing":
-            break
-        await asyncio.sleep(3)
+    result = await asyncio.to_thread(
+        smm_place_order, ref, uid, flow["svc"], flow["qty"], flow["link"], flow["stars"])
 
     back = [("🚀 رشق لكل شيء", "smm_all_menu"), ("🔙 القائمة الرئيسية", "main_menu")]
     if result and result.get("ok"):
@@ -147,7 +138,8 @@ async def smm_buy_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         fresh = get_user(uid)
         _apply_credit(fresh, cents, f"SMM order refund: {flow['name']}")
         save_user(uid, fresh)
-        why = "تغيّر السعر، أعد الطلب." if result.get("error") == "price_changed" else "تعذر تنفيذ الطلب."
+        why = ("تغيّر السعر، أعد الطلب." if result.get("error") == "price_changed"
+               else "رفض موقع الرشق الطلب، تأكد من الرابط ثم أعد المحاولة.")
         await _show(update, context, f"❌ {why}\n💰 أُعيد المبلغ إلى رصيدك.", back)
         return
     # نتيجة غير مؤكدة: لا نردّ المال تلقائياً حتى لا يتكرر التنفيذ، وننبّه المالك.
@@ -155,7 +147,7 @@ async def smm_buy_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await context.bot.send_message(
             OWNER_ID,
             f"⚠️ طلب رشق غير مؤكد\nالعضو: {uid}\nالمرجع: {ref}\nالخدمة: {flow['name']} × {flow['qty']}\n"
-            f"المبلغ المخصوم: ${cents / 100:.2f}\nراجع جدول emailbot_smm_orders في بوت الرشق.")
+            f"المبلغ المخصوم: ${cents / 100:.2f}\nراجع الطلب في smm_orders.json وعند موقع الرشق.")
     except Exception:
         pass
     await _show(update, context,

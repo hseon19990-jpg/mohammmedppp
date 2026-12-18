@@ -3661,50 +3661,15 @@ async def process_pending_referrals(update: Update, context: ContextTypes.DEFAUL
 
 
 # ==================== رشق لكل شيء (خدمات بوت الرشق) ====================
-_SMM_ALL_CACHE: Dict[str, Any] = {"at": 0.0, "data": None}
-_SMM_ALL_TTL = 60  # ثانية
-
-
 def get_task_link_key() -> str:
     """مفتاح ربط المهام/الخدمات/الشحن مع بوت الرشق: يُضبط من إعدادات الإحالة داخل البوت."""
     return str(load_config().get("task_link_key") or "").strip()
 
 
-def _fetch_smm_services_sync() -> Optional[dict]:
-    """يجلب قائمة خدمات الرشق من بوت الرشق (نقطة /partner/smm-services).
-
-    يستخدم نفس رابط الربط (ref2_api_url) لكن بمفتاح المهام والشحن (task_link_key) المضبوط من إعدادات الإحالة.
-    """
-    api = normalize_partner_api_url(str(load_config().get("ref2_api_url") or ""))
-    key = get_task_link_key()
-    if not api or not key:
-        return None
-    request = urllib.request.Request(
-        f"{api}/partner/smm-services",
-        headers={"X-Partner-Key": key, "Accept": "application/json",
-                 "User-Agent": "mohammmedppp-bot"})
-    try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            payload = json.loads(response.read(2_000_000).decode("utf-8"))
-    except Exception as exc:
-        logger.warning("SMM services request failed (%s)", type(exc).__name__)
-        return None
-    if not isinstance(payload, dict) or not isinstance(payload.get("platforms"), list):
-        return None
-    return payload
-
-
 async def _get_smm_services() -> Optional[dict]:
-    now = time.time()
-    cached = _SMM_ALL_CACHE.get("data")
-    if cached is not None and now - float(_SMM_ALL_CACHE.get("at") or 0) < _SMM_ALL_TTL:
-        return cached
-    data = await asyncio.to_thread(_fetch_smm_services_sync)
-    if data is not None:
-        _SMM_ALL_CACHE["data"] = data
-        _SMM_ALL_CACHE["at"] = now
-        return data
-    return cached  # آخر نسخة ناجحة إن وُجدت (قد تكون None)
+    """كتالوج «رشق لكل شيء» من الخدمات المحفوظة داخل هذا البوت (smm_local)."""
+    from telegram_bot.smm_local import get_catalog
+    return await asyncio.to_thread(get_catalog)
 
 
 async def _smm_all_show(update: Update, context: ContextTypes.DEFAULT_TYPE,
