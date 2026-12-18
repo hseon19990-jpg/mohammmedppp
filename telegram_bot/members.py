@@ -33,30 +33,17 @@ async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     buttons = [
         [(t(uid, "btn_ask_ai"), "ask_ai")],   # زر الذكاء الاصطناعي وحده في أعلى القائمة
-        (t(uid, "btn_sell_old"), "add_account"),
-        (t(uid, "btn_sell_new"), "sell_new_email"),
-        (t(uid, "btn_wallet"), "my_wallet"),
-    ]
-
-    pending_sell = get_pending_sell_sessions(uid)
-    if pending_sell:
-        buttons.append((f"⏳ استئناف طلبك السابق ({len(pending_sell)})", "resume_sell_new"))
-
-    gift_config = get_daily_gift_config()
-    if gift_config["enabled"]:
-        buttons.append(("🎁 الهدية اليومية", "daily_gift_view"))
-    buttons.extend([
-        (t(uid, "btn_transactions"), "my_transactions"),
+        (t(uid, "btn_sell_email"), "sell_email_menu"),
+        (t(uid, "btn_gifts"), "gifts_menu"),
+        # إكمال مهام + شحن نقاط جنباً إلى جنب في صف واحد
+        [(t(uid, "btn_tasks"), "tasks_menu"), (t(uid, "btn_topup"), "tasks_topup")],
         (t(uid, "btn_my_accounts"), "my_accounts"),
         (t(uid, "btn_top_sellers"), "top_sellers"),
-        (t(uid, "btn_rejected"), "rejected_emails"),
         (t(uid, "btn_tutorials"), "tutorials"),
         (t(uid, "btn_store"), "withdraw_store"),
-        ("✅ إكمال مهام", "tasks_menu"),
         (t(uid, "btn_referral"), "referral_menu"),
-        (t(uid, "btn_edit_accounts"), "edit_my_accounts"),
         (t(uid, "btn_language"), "language_menu"),
-    ])
+    ]
     if not is_admin(uid) and uid != OWNER_ID:
         buttons.append(("🙋 التطوع لأصبح أدمن", "volunteer_menu"))
     from telegram_bot.invite_sup import is_invite_sup
@@ -83,6 +70,46 @@ async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             text, parse_mode=ParseMode.HTML,
             reply_markup=member_menu_keyboard(buttons))
+
+
+# ==================== SUB MENUS ====================
+async def sell_email_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """قسم «بيع الإيميل»: بيع قديم + بيع جديد + استئناف الطلب السابق + تعديل الحسابات."""
+    if not await check_forced_channel(update, context):
+        return
+    query = update.callback_query
+    uid = query.from_user.id
+    clear_edit_state(context)
+    buttons = [
+        (t(uid, "btn_sell_old"), "add_account"),
+        (t(uid, "btn_sell_new"), "sell_new_email"),
+    ]
+    pending_sell = get_pending_sell_sessions(uid)
+    if pending_sell:
+        buttons.append([(t(uid, "btn_resume_sell", n=len(pending_sell)), "resume_sell_new")])
+    buttons.append([(t(uid, "btn_edit_accounts"), "edit_my_accounts")])
+    buttons.append([(t(uid, "main_menu"), "main_menu")])
+    await _safe_edit(query, t(uid, "sell_menu_title"), parse_mode=ParseMode.HTML,
+                     reply_markup=kb_vertical(buttons))
+
+
+async def gifts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """قسم «الهدايا»: أموالي + سجل المعاملات + الهدية اليومية + الإيميلات المرفوضة."""
+    if not await check_forced_channel(update, context):
+        return
+    query = update.callback_query
+    uid = query.from_user.id
+    buttons = [
+        (t(uid, "btn_wallet"), "my_wallet"),
+        (t(uid, "btn_transactions"), "my_transactions"),
+    ]
+    if get_daily_gift_config()["enabled"]:
+        buttons.append((t(uid, "btn_daily_gift"), "daily_gift_view"))
+    buttons.append((t(uid, "btn_rejected"), "rejected_emails"))
+    # الصف الأخير فردي (زر الرجوع) فيبقى كاملاً
+    buttons.append([(t(uid, "main_menu"), "main_menu")])
+    await _safe_edit(query, t(uid, "gifts_menu_title"), parse_mode=ParseMode.HTML,
+                     reply_markup=kb_vertical(buttons))
 
 
 # ==================== DAILY GIFT VIEW ====================

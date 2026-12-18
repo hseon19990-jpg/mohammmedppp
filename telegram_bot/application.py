@@ -390,6 +390,10 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await main_menu(update, context)
     elif data == "language_menu":
         await language_menu(update, context)
+    elif data == "sell_email_menu":
+        await sell_email_menu(update, context)
+    elif data == "gifts_menu":
+        await gifts_menu(update, context)
     elif data == "ask_ai":
         await ask_ai_start(update, context)
     elif data == "ai_settings":
