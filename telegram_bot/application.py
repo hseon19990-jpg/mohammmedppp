@@ -1097,7 +1097,6 @@ async def initialize_application(application: Application):
         logger.exception("migrate_second_check_blocks failed")
     if application.job_queue:
         application.job_queue.run_repeating(ref_contest_tick, interval=60, first=30)
-        application.job_queue.run_repeating(invsup_job, interval=60, first=45)
         application.job_queue.run_repeating(finalize_stale_rejections_job, interval=600, first=60)
         from telegram_bot.tasks import tasks_channel_health_job
         from telegram_bot.referral_guard import rg_admin_check_job

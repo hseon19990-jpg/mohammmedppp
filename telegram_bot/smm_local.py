@@ -2,8 +2,10 @@
 
 • الخدمات تُحفظ محلياً في smm_services.json، والطلبات في smm_orders.json.
 • التنفيذ مباشرة على مواقع الرشق (SMMMAIN / JustAnotherPanel / SmmFollows)،
-  ومفاتيح المواقع تُوضع في متغيرات البيئة فقط:
+  والمواقع ومفاتيحها تُدار من لوحة المالك ← «🌐 API مواقع الرشق» (المفاتيح مشفّرة في smm_panels.json).
+  المواقع الثلاثة المدمجة (SMMMAIN / JustAnotherPanel / SmmFollows) يمكن أيضاً ضبط مفاتيحها بمتغيرات البيئة:
       SMMMAIN_API_KEY ، JUSTANOTHERPANEL_API_KEY ، SMMFOLLOWS_API_KEY
+  والمفتاح المحفوظ من لوحة المالك له الأولوية على متغير البيئة.
 • «سحب الخدمات» (المالك): يستورد الخدمات مرة واحدة من بوت ستارت عبر /partner/smm-export.
 • «إضافة خدمة» (المالك): الموقع ← المنصة ← القسم ← رقم الخدمة ← الاسم ← الوصف ← الحدود ← السعر.
 
@@ -11,6 +13,7 @@
 """
 
 import html
+import ipaddress
 from decimal import Decimal, ROUND_CEILING
 
 from telegram_bot.core import *
@@ -18,7 +21,10 @@ from telegram_bot.core import *
 SMM_DB = DATA_DIR / "smm_services.json"
 SMM_ORDERS_DB = DATA_DIR / "smm_orders.json"
 
-# رقم الموقع ← (الاسم، رابط الـ API، متغير البيئة الذي يحمل المفتاح)
+SMM_PANELS_DB = DATA_DIR / "smm_panels.json"
+CUSTOM_PANEL_START = 10  # أرقام المواقع التي يضيفها المالك تبدأ من هنا
+
+# المواقع المدمجة: رقم الموقع ← (الاسم، رابط الـ API، متغير البيئة الذي يحمل المفتاح)
 PANELS = {
     1: ("SMMMAIN", "https://smmmain.com/api/v2", "SMMMAIN_API_KEY"),
     2: ("JustAnotherPanel", "https://justanotherpanel.com/api/v2", "JUSTANOTHERPANEL_API_KEY"),
@@ -74,9 +80,153 @@ def cost_stars(quantity: int, ppp) -> int:
         return 0
 
 
-def panel_key(panel: int) -> str:
-    info = PANELS.get(int(panel))
-    return os.environ.get(info[2], "").strip() if info else ""
+# ==================== مواقع الرشق (API) ====================
+def _panels_db() -> dict:
+    data = load_json(SMM_PANELS_DB)
+    for field in ("custom", "keys", "urls"):
+        if not isinstance(data.get(field), dict):
+            data[field] = {}
+    try:
+        data["next_id"] = max(CUSTOM_PANEL_START, int(data.get("next_id") or CUSTOM_PANEL_START))
+    except (TypeError, ValueError):
+        data["next_id"] = CUSTOM_PANEL_START
+    return data
+
+
+def _save_panels(data: dict) -> None:
+    save_json(SMM_PANELS_DB, data)
+
+
+def all_panels() -> Dict[int, dict]:
+    """كل المواقع: المدمجة + التي أضافها المالك. {id: {id, name, url, env, builtin}}."""
+    db = _panels_db()
+    out: Dict[int, dict] = {}
+    for pid, (name, url, env) in PANELS.items():
+        out[pid] = {"id": pid, "name": name, "url": str(db["urls"].get(str(pid)) or url),
+                    "env": env, "builtin": True}
+    for key, rec in db["custom"].items():
+        try:
+            pid = int(key)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(rec, dict) and rec.get("url"):
+            out[pid] = {"id": pid, "name": str(rec.get("name") or f"#{pid}"), "url": str(rec["url"]),
+                        "env": None, "builtin": False}
+    return out
+
+
+def panel_info(panel) -> Optional[dict]:
+    try:
+        return all_panels().get(int(panel))
+    except (TypeError, ValueError):
+        return None
+
+
+def panel_name(panel) -> str:
+    info = panel_info(panel)
+    return info["name"] if info else "؟"
+
+
+def panel_key(panel) -> str:
+    try:
+        pid = int(panel)
+    except (TypeError, ValueError):
+        return ""
+    stored = dec(_panels_db()["keys"].get(str(pid)) or "").strip()
+    if stored:
+        return stored
+    builtin = PANELS.get(pid)
+    return os.environ.get(builtin[2], "").strip() if builtin else ""
+
+
+def panel_key_source(panel) -> str:
+    """مصدر المفتاح: bot (محفوظ من لوحة المالك) | env (متغير بيئة) | '' (غير موجود)."""
+    try:
+        pid = int(panel)
+    except (TypeError, ValueError):
+        return ""
+    if dec(_panels_db()["keys"].get(str(pid)) or "").strip():
+        return "bot"
+    builtin = PANELS.get(pid)
+    return "env" if builtin and os.environ.get(builtin[2], "").strip() else ""
+
+
+def mask_key(key: str) -> str:
+    key = str(key or "")
+    return "••••" + key[-4:] if len(key) > 8 else "••••"
+
+
+def normalize_panel_url(raw) -> Optional[str]:
+    """يقبل site.com أو https://site.com أو https://site.com/api/v2 ويعيد رابط الـ API الكامل (https فقط)."""
+    raw = str(raw or "").strip()
+    if not raw or any(ch.isspace() for ch in raw) or len(raw) > 200:
+        return None
+    if "://" not in raw:
+        raw = "https://" + raw
+    try:
+        parts = urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        parts.port  # يرفع ValueError إن كان المنفذ غير صالح
+    except ValueError:
+        return None
+    if parts.scheme != "https" or not host or parts.username or parts.password:
+        return None
+    if host == "localhost" or "." not in host and ":" not in host:
+        return None
+    if host.endswith((".local", ".internal", ".localhost")):
+        return None
+    try:
+        if not ipaddress.ip_address(host).is_global:
+            return None
+    except ValueError:
+        pass  # اسم نطاق عادي
+    path = parts.path.rstrip("/")
+    if path in ("", "/api"):
+        path = "/api/v2"
+    return f"https://{parts.netloc}{path}"
+
+
+def set_panel_key(panel: int, key: str) -> None:
+    db = _panels_db()
+    db["keys"][str(int(panel))] = enc(key)
+    _save_panels(db)
+    _PANEL_SERVICES_CACHE.pop(int(panel), None)
+
+
+def set_panel_url(panel: int, url: str) -> None:
+    pid = int(panel)
+    db = _panels_db()
+    if pid in PANELS:
+        db["urls"][str(pid)] = url
+    elif str(pid) in db["custom"]:
+        db["custom"][str(pid)]["url"] = url
+    _save_panels(db)
+    _PANEL_SERVICES_CACHE.pop(pid, None)
+
+
+def add_custom_panel(name: str, url: str, key: str) -> int:
+    db = _panels_db()
+    pid = db["next_id"]
+    db["next_id"] = pid + 1
+    db["custom"][str(pid)] = {"id": pid, "name": name, "url": url}
+    db["keys"][str(pid)] = enc(key)
+    _save_panels(db)
+    return pid
+
+
+def panel_services_count(panel: int) -> int:
+    return sum(1 for s in _db()["services"].values() if int(s.get("panel") or 1) == int(panel))
+
+
+def delete_custom_panel(panel: int) -> bool:
+    pid = int(panel)
+    db = _panels_db()
+    if db["custom"].pop(str(pid), None) is None:
+        return False
+    db["keys"].pop(str(pid), None)
+    _save_panels(db)
+    _PANEL_SERVICES_CACHE.pop(pid, None)
+    return True
 
 
 # ==================== الكتالوج الذي يراه الأعضاء ====================
@@ -119,19 +269,23 @@ def quote(service_id: int, quantity: int) -> dict:
 
 
 # ==================== الاتصال بمواقع الرشق ====================
-def _panel_post(panel: int, action: str, params: dict, timeout: int = PANEL_TIMEOUT):
-    """يعيد (النوع، البيانات): ok | rejected | no_key | unknown. unknown = لا نعرف هل نُفِّذ الطلب."""
-    info = PANELS.get(int(panel))
-    key = panel_key(panel)
+def _panel_post(panel: int, action: str, params: dict, timeout: int = PANEL_TIMEOUT,
+                _url: Optional[str] = None, _key: Optional[str] = None):
+    """يعيد (النوع، البيانات): ok | rejected | no_key | unknown. unknown = لا نعرف هل نُفِّذ الطلب.
+
+    _url/_key اختياريان لتجربة موقع قبل حفظه (بدون تخزين المفتاح).
+    """
+    info = panel_info(panel) if _url is None else {"name": "new-panel", "url": _url}
+    key = _key if _key is not None else panel_key(panel)
     if not info or not key:
         return "no_key", None
     body = urllib.parse.urlencode({"key": key, "action": action, **params}).encode()
-    request = urllib.request.Request(info[1], data=body, headers={"User-Agent": "mohammmedppp-bot"})
+    request = urllib.request.Request(info["url"], data=body, headers={"User-Agent": "mohammmedppp-bot"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             payload = json.loads(response.read(8_000_000).decode("utf-8"))
     except Exception as exc:
-        logger.warning("SMM panel %s %s failed (%s)", info[0], action, type(exc).__name__)
+        logger.warning("SMM panel %s %s failed (%s)", info["name"], action, type(exc).__name__)
         return "unknown", None
     if isinstance(payload, dict) and payload.get("error"):
         return "rejected", payload
@@ -158,6 +312,19 @@ def panel_service_info(panel: int, service_id: int) -> Optional[dict]:
         if isinstance(s, dict) and str(s.get("service")) == str(service_id):
             return s
     return {}
+
+
+def panel_balance(panel: int, _url: Optional[str] = None, _key: Optional[str] = None) -> dict:
+    """يفحص الاتصال والمفتاح عبر action=balance. يعيد {ok, balance, currency} أو {ok: False, error}."""
+    kind, payload = _panel_post(panel, "balance", {}, timeout=25, _url=_url, _key=_key)
+    if kind == "ok" and isinstance(payload, dict) and payload.get("balance") is not None:
+        return {"ok": True, "balance": str(payload["balance"])[:30],
+                "currency": str(payload.get("currency") or "")[:10]}
+    if kind == "rejected":
+        return {"ok": False, "error": str((payload or {}).get("error") or "rejected")[:120]}
+    if kind == "no_key":
+        return {"ok": False, "error": "no_key"}
+    return {"ok": False, "error": "network" if kind == "unknown" else "bad_response"}
 
 
 def place_order(ref: str, uid: int, service_id: int, quantity: int, link: str, stars: int) -> dict:
@@ -224,6 +391,7 @@ def import_services(rows: list) -> Tuple[int, int, int]:
     data = _db()
     by_src = {int(s["src"]): s for s in data["services"].values() if s.get("src") is not None}
     added = updated = skipped = 0
+    known_panels = all_panels()
     for r in rows:
         try:
             src = int(r["id"])
@@ -238,7 +406,7 @@ def import_services(rows: list) -> Tuple[int, int, int]:
         except (KeyError, TypeError, ValueError):
             skipped += 1
             continue
-        if rec["panel"] not in PANELS or not rec["name"] or rec["max"] < rec["min"]:
+        if rec["panel"] not in known_panels or not rec["name"] or rec["max"] < rec["min"]:
             skipped += 1
             continue
         old = by_src.get(src)
@@ -287,17 +455,19 @@ def _back_menu():
 
 async def smm_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("smm_add", None)
+    context.user_data.pop("smm_pn", None)
     if context.user_data.get("mode") == "smm_add":
         context.user_data.pop("mode", None)
     services = list(_db()["services"].values())
     active = sum(1 for s in services if s.get("active", True))
-    keys = "\n".join(f"{'✅' if panel_key(p) else '❌'} {PANELS[p][0]} (<code>{PANELS[p][2]}</code>)"
-                     for p in PANELS)
+    panels = all_panels()
+    keys = "\n".join(f"{'✅' if panel_key(p) else '❌'} {html.escape(panels[p]['name'])}" for p in sorted(panels))
     await _show(update, context,
                 "🚀 <b>خدمات الرشق</b>\n\n"
                 f"📦 الخدمات: <b>{len(services)}</b> (مفعّلة: {active})\n\n"
-                f"🔑 مفاتيح المواقع:\n{keys}",
-                [("📥 سحب الخدمات", "smm_adm_pull"), ("➕ إضافة خدمة", "smm_adm_add"),
+                f"🔑 مواقع الرشق:\n{keys}",
+                [("🌐 API مواقع الرشق", "smm_adm_pn"),
+                 ("📥 سحب الخدمات", "smm_adm_pull"), ("➕ إضافة خدمة", "smm_adm_add"),
                  ("📋 الخدمات", "smm_adm_list:0"), ("🔙 لوحة المالك", "owner_panel")])
 
 
@@ -320,20 +490,192 @@ async def smm_admin_pull(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     added, updated, skipped = await asyncio.to_thread(import_services, payload["services"])
     used = {int(s.get("panel") or 1) for s in _db()["services"].values()}
-    missing = [PANELS[p][2] for p in sorted(used) if p in PANELS and not panel_key(p)]
-    warn = ("\n\n⚠️ مفاتيح مواقع ناقصة، ضعها في متغيرات البيئة وإلا فلن تُنفَّذ الطلبات:\n"
-            + "\n".join(f"<code>{m}</code>" for m in missing)) if missing else ""
+    panels = all_panels()
+    missing = [panels[p]["name"] for p in sorted(used) if p in panels and not panel_key(p)]
+    warn = ("\n\n⚠️ مواقع ينقصها المفتاح، أضفه من «🌐 API مواقع الرشق» وإلا فلن تُنفَّذ الطلبات:\n"
+            + "\n".join(f"• {html.escape(m)}" for m in missing)) if missing else ""
     await _show(update, context,
                 "✅ <b>تم سحب الخدمات</b>\n\n"
                 f"➕ جديدة: <b>{added}</b>\n🔄 محدَّثة: <b>{updated}</b>\n⏭ متجاهلة: <b>{skipped}</b>" + warn,
                 [("📋 الخدمات", "smm_adm_list:0"), _back_menu()])
 
 
+# ----- API مواقع الرشق -----
+_BALANCE_ERRORS = {
+    "no_key": "لا يوجد مفتاح محفوظ لهذا الموقع.",
+    "network": "تعذر الاتصال بالموقع (تحقق من الرابط).",
+    "bad_response": "ردّ الموقع غير مفهوم، تأكد أن الرابط رابط API صحيح (…/api/v2).",
+}
+
+
+def _balance_line(result: dict) -> str:
+    if result.get("ok"):
+        return f"✅ الاتصال سليم — رصيدك لدى الموقع: <b>{html.escape(result['balance'])} {html.escape(result['currency'])}</b>"
+    err = str(result.get("error") or "")
+    return f"⚠️ فشل الفحص: {html.escape(_BALANCE_ERRORS.get(err, err))}"
+
+
+def _panels_back():
+    return ("🔙 مواقع الرشق", "smm_adm_pn")
+
+
+async def smm_panels_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.pop("smm_pn", None)
+    context.user_data.pop("smm_add", None)
+    if context.user_data.get("mode") == "smm_add":
+        context.user_data.pop("mode", None)
+    panels = all_panels()
+    icons = {"bot": "✅", "env": "✅", "": "❌"}
+    buttons = [(f"{icons[panel_key_source(p)]} {panels[p]['name']}", f"smm_adm_pnv:{p}") for p in sorted(panels)]
+    buttons += [("➕ إضافة موقع", "smm_adm_pna"), _back_menu()]
+    await _show(update, context,
+                "🌐 <b>API مواقع الرشق</b>\n\n"
+                "أضف هنا مواقع الرشق (لوحات SMM) برابط الـ API ومفتاحها، وبعدها تضيف الخدمات من «➕ إضافة خدمة».\n"
+                "✅ المفتاح موجود   ❌ المفتاح ناقص",
+                buttons)
+
+
+async def smm_panel_view(update: Update, context: ContextTypes.DEFAULT_TYPE, pid: int, extra: str = ""):
+    context.user_data.pop("smm_pn", None)
+    if context.user_data.get("mode") == "smm_add":
+        context.user_data.pop("mode", None)
+    info = panel_info(pid)
+    if not info:
+        await _show(update, context, "⚠️ الموقع غير موجود.", [_panels_back()])
+        return
+    source = panel_key_source(pid)
+    key_text = ("🔑 المفتاح: <code>" + html.escape(mask_key(panel_key(pid))) + "</code> ("
+                + ("محفوظ في البوت" if source == "bot" else "من متغير البيئة") + ")") if source else "🔑 المفتاح: ❌ غير موجود"
+    buttons = [("💰 فحص الاتصال والرصيد", f"smm_adm_pnb:{pid}"),
+               ("🔑 تغيير المفتاح" if source else "🔑 إضافة المفتاح", f"smm_adm_pnk:{pid}"),
+               ("🔗 تغيير الرابط", f"smm_adm_pnu:{pid}")]
+    if not info["builtin"]:
+        buttons.append(("🗑 حذف الموقع", f"smm_adm_pnd:{pid}"))
+    buttons.append(_panels_back())
+    await _show(update, context,
+                f"🌐 <b>{html.escape(info['name'])}</b> [{pid}]\n"
+                f"🔗 <code>{html.escape(info['url'])}</code>\n{key_text}\n"
+                f"📦 الخدمات المرتبطة: <b>{panel_services_count(pid)}</b>"
+                + (f"\n\n{extra}" if extra else ""),
+                buttons)
+
+
+async def smm_panels_router(update: Update, context: ContextTypes.DEFAULT_TYPE, name: str, arg: str):
+    query = update.callback_query
+    pid = int(arg) if arg.isdigit() else 0
+    if name == "smm_adm_pn":
+        await smm_panels_menu(update, context)
+    elif name == "smm_adm_pna":
+        context.user_data["smm_pn"] = {"stage": "name"}
+        context.user_data["mode"] = "smm_add"
+        await _show(update, context,
+                    "➕ <b>إضافة موقع رشق</b>\n\nأرسل <b>اسم الموقع</b> (للعرض فقط، مثال: SMM Kings):",
+                    [_panels_back()])
+    elif name == "smm_adm_pnv":
+        await smm_panel_view(update, context, pid)
+    elif name == "smm_adm_pnb":
+        if not panel_info(pid):
+            await smm_panels_menu(update, context)
+            return
+        await query.answer("⏳ جاري الفحص...")
+        result = await asyncio.to_thread(panel_balance, pid)
+        await smm_panel_view(update, context, pid, _balance_line(result))
+    elif name in ("smm_adm_pnk", "smm_adm_pnu"):
+        info = panel_info(pid)
+        if not info:
+            await smm_panels_menu(update, context)
+            return
+        is_key = name == "smm_adm_pnk"
+        context.user_data["smm_pn"] = {"stage": "edit_key" if is_key else "edit_url", "pid": pid}
+        context.user_data["mode"] = "smm_add"
+        prompt = ("🔑 أرسل <b>مفتاح API الجديد</b> للموقع. سأحذف رسالتك بعد قراءتها حفاظاً على المفتاح:" if is_key
+                  else "🔗 أرسل <b>رابط الـ API الجديد</b> (مثال: https://example.com/api/v2):")
+        await _show(update, context, f"🌐 <b>{html.escape(info['name'])}</b>\n\n{prompt}",
+                    [("🔙 رجوع", f"smm_adm_pnv:{pid}")])
+    elif name == "smm_adm_pnd":
+        info = panel_info(pid)
+        if not info or info["builtin"]:
+            await _alert(query, "لا يمكن حذف هذا الموقع.")
+            return
+        used = panel_services_count(pid)
+        if used:
+            await _alert(query, f"لا يمكن الحذف: {used} خدمة مرتبطة بهذا الموقع. احذفها أو أوقفها أولاً.")
+            return
+        await _show(update, context, f"⚠️ حذف الموقع <b>{html.escape(info['name'])}</b> ومفتاحه نهائياً؟",
+                    [("✅ نعم، احذف", f"smm_adm_pndok:{pid}"), ("🔙 رجوع", f"smm_adm_pnv:{pid}")])
+    elif name == "smm_adm_pndok":
+        info = panel_info(pid)
+        if info and not info["builtin"] and not panel_services_count(pid):
+            delete_custom_panel(pid)
+        await smm_panels_menu(update, context)
+
+
+async def _panel_text(update: Update, context: ContextTypes.DEFAULT_TYPE, flow: dict) -> bool:
+    # النص الخام بدون تحويل الأرقام: المفاتيح والروابط حساسة للأحرف.
+    raw = (update.message.text or "").strip()
+    stage = flow.get("stage")
+    reply = update.message.reply_text
+    if stage == "name":
+        if not (1 <= len(raw) <= 40):
+            await reply("⚠️ أرسل اسماً من 1 إلى 40 حرفاً.")
+            return True
+        flow.update(name=raw, stage="url")
+        await reply("🔗 أرسل <b>رابط الـ API</b> للموقع.\nيكفي النطاق مثل <code>example.com</code> "
+                    "وسأكمله إلى <code>/api/v2</code>.", parse_mode=ParseMode.HTML)
+        return True
+    if stage in ("url", "edit_url"):
+        url = normalize_panel_url(raw)
+        if not url:
+            await reply("⚠️ رابط غير صالح. أرسل رابط https لموقع حقيقي، مثال: https://example.com/api/v2")
+            return True
+        if stage == "edit_url":
+            pid = int(flow["pid"])
+            set_panel_url(pid, url)
+            context.user_data.pop("smm_pn", None)
+            context.user_data.pop("mode", None)
+            await smm_panel_view(update, context, pid, "✅ تم تحديث الرابط.")
+            return True
+        flow.update(url=url, stage="key")
+        await reply("🔑 أرسل الآن <b>مفتاح API</b> الخاص بحسابك في الموقع.\n"
+                    "🛡 سأحذف رسالتك بعد قراءتها وأحفظ المفتاح مشفّراً.", parse_mode=ParseMode.HTML)
+        return True
+    if stage in ("key", "edit_key"):
+        try:
+            await update.message.delete()  # لا نترك المفتاح ظاهراً في المحادثة
+        except Exception:
+            pass
+        if not (8 <= len(raw) <= 200) or any(ch.isspace() for ch in raw):
+            await _show(update, context, "⚠️ مفتاح غير صالح (بدون مسافات، 8 أحرف على الأقل). أرسله مرة أخرى:", [_panels_back()])
+            return True
+        if stage == "edit_key":
+            pid = int(flow["pid"])
+            info = panel_info(pid)
+            if not info:
+                context.user_data.pop("smm_pn", None)
+                context.user_data.pop("mode", None)
+                await smm_panels_menu(update, context)
+                return True
+            result = await asyncio.to_thread(panel_balance, pid, info["url"], raw)
+            set_panel_key(pid, raw)
+            context.user_data.pop("smm_pn", None)
+            context.user_data.pop("mode", None)
+            await smm_panel_view(update, context, pid, "🔑 تم حفظ المفتاح.\n" + _balance_line(result))
+            return True
+        result = await asyncio.to_thread(panel_balance, 0, flow["url"], raw)
+        pid = add_custom_panel(flow["name"], flow["url"], raw)
+        context.user_data.pop("smm_pn", None)
+        context.user_data.pop("mode", None)
+        await smm_panel_view(update, context, pid, "✅ تمت إضافة الموقع.\n" + _balance_line(result))
+        return True
+    return False
+
+
 # ----- إضافة خدمة -----
 async def smm_admin_add_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["smm_add"] = {"stage": "panel"}
     context.user_data.pop("mode", None)
-    buttons = [(f"{'✅' if panel_key(p) else '❌'} {PANELS[p][0]}", f"smm_adm_p:{p}") for p in PANELS]
+    panels = all_panels()
+    buttons = [(f"{'✅' if panel_key(p) else '❌'} {panels[p]['name']}", f"smm_adm_p:{p}") for p in sorted(panels)]
     buttons.append(_back_menu())
     await _show(update, context, "➕ <b>إضافة خدمة</b>\n\nاختر موقع الرشق:", buttons)
 
@@ -396,7 +738,7 @@ async def _save_new_service(update, context, flow, usd_per_1000: float):
     context.user_data.pop("mode", None)
     await _show(update, context,
                 f"✅ <b>تمت إضافة الخدمة</b>\n\n🔹 {html.escape(flow['name'])}\n"
-                f"🌐 الموقع: {PANELS[flow['panel']][0]}\n📉 {flow['min']} — 📈 {flow['max']}\n"
+                f"🌐 الموقع: {html.escape(panel_name(flow['panel']))}\n📉 {flow['min']} — 📈 {flow['max']}\n"
                 f"💰 ${usd_per_1000:g} لكل 1000",
                 [("➕ إضافة أخرى", "smm_adm_add"), _back_menu()])
 
@@ -404,6 +746,9 @@ async def _save_new_service(update, context, flow, usd_per_1000: float):
 async def smm_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     if not _is_owner(update):
         return False
+    pn_flow = context.user_data.get("smm_pn")
+    if isinstance(pn_flow, dict):
+        return await _panel_text(update, context, pn_flow)
     flow = context.user_data.get("smm_add")
     if not isinstance(flow, dict):
         context.user_data.pop("mode", None)
@@ -421,7 +766,7 @@ async def smm_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await reply("⚠️ تعذر جلب قائمة الموقع (تأكد من المفتاح والاتصال).")
             return True
         if not info:
-            await reply(f"⚠️ لم أجد الخدمة في {PANELS[flow['panel']][0]}. تأكد من الرقم.")
+            await reply(f"⚠️ لم أجد الخدمة في {panel_name(flow['panel'])}. تأكد من الرقم.")
             return True
         flow.update(api_id=int(text), info=info, stage="name")
         await reply(
@@ -492,7 +837,7 @@ async def smm_admin_service(update: Update, context: ContextTypes.DEFAULT_TYPE, 
     on = s.get("active", True)
     await _show(update, context,
                 f"🔹 <b>{html.escape(s['name'])}</b> [{s['id']}]\n"
-                f"🌐 {PANELS.get(int(s.get('panel') or 1), ('؟',))[0]} — خدمة الموقع: <code>{s['api_id']}</code>\n"
+                f"🌐 {html.escape(panel_name(s.get('panel') or 1))} — خدمة الموقع: <code>{s['api_id']}</code>\n"
                 f"📂 {PLATFORM_LABELS.get(s.get('platform'), s.get('platform'))} / "
                 f"{CATEGORY_LABELS.get(s.get('category'), s.get('category'))}\n"
                 f"📉 {s['min']} — 📈 {s['max']}\n💰 ${_usd_per_1000(s.get('ppp')):g} لكل 1000\n"
@@ -511,6 +856,8 @@ async def smm_admin_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     name, _, arg = data.partition(":")
     if name == "smm_adm":
         await smm_admin_menu(update, context)
+    elif name.startswith("smm_adm_pn"):
+        await smm_panels_router(update, context, name, arg)
     elif name == "smm_adm_pull":
         await smm_admin_pull(update, context)
     elif name == "smm_adm_add":
@@ -538,9 +885,9 @@ async def smm_admin_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not isinstance(flow, dict):
             await smm_admin_menu(update, context)
             return
-        if name == "smm_adm_p" and arg.isdigit() and int(arg) in PANELS:
+        if name == "smm_adm_p" and arg.isdigit() and int(arg) in all_panels():
             if not panel_key(int(arg)):
-                await _alert(query, f"ضع المفتاح {PANELS[int(arg)][2]} في متغيرات البيئة أولاً.")
+                await _alert(query, "أضف مفتاح هذا الموقع أولاً من «🌐 API مواقع الرشق».")
                 return
             flow.update(panel=int(arg), stage="platform")
             await _ask_platform(update, context)
