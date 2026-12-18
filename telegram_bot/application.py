@@ -922,7 +922,7 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await pull_numbers_button(update, context)
     elif data == "numbers_browse":
         await numbers_browse(update, context)
-    elif data.startswith(("numf:", "numc:", "numn:", "numget:")):
+    elif data.startswith(("numo:", "numf:", "numc:", "numn:", "numget:", "numkick:")):
         await numbers_router(update, context)
     elif data == "referral_stats":
         await referral_stats(update, context)
@@ -1076,6 +1076,8 @@ async def initialize_application(application: Application):
         from telegram_bot.tasks import tasks_leave_check_job, topup_refund_job
         application.job_queue.run_repeating(tasks_leave_check_job, interval=1800, first=600)
         application.job_queue.run_repeating(topup_refund_job, interval=300, first=120)
+        from telegram_bot.numbers_import import numbers_twofa_reset_job
+        application.job_queue.run_repeating(numbers_twofa_reset_job, interval=600, first=180)
     await application.bot.set_my_commands(
         [
             BotCommand("start", "check your account status"),
