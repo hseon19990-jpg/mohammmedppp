@@ -2686,7 +2686,15 @@ def forced_channels_keyboard(missing: List[dict]) -> InlineKeyboardMarkup:
 
 
 async def check_forced_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    channels = get_forced_channels()
+    channels = list(get_forced_channels())
+    try:
+        from telegram_bot.tasks import get_paid_forced_channels, paid_forced_record, paid_forced_notify_done
+        paid = get_paid_forced_channels()
+    except Exception:
+        logger.exception("Paid forced channels unavailable")
+        paid = []
+    seen_channels = {str(i["channel"]).lower() for i in channels}
+    channels += [p for p in paid if str(p["channel"]).lower() not in seen_channels]
     if not channels:
         return True
     user_id = update.effective_user.id
@@ -2697,12 +2705,24 @@ async def check_forced_channel(update: Update, context: ContextTypes.DEFAULT_TYP
     missing = []
     for item in channels:
         joined = False
+        failed = False
         try:
             member = await context.bot.get_chat_member(item["channel"], user_id)
             joined = member.status in {"member", "administrator", "creator"} or (
                 member.status == "restricted" and getattr(member, "is_member", False))
         except Exception as exc:
+            failed = True
             logger.warning("Forced-channel check failed for %s on %s: %s", user_id, item["channel"], exc)
+        campaign = item.get("_campaign")
+        if campaign is not None:
+            # قناة مدفوعة: لا نحجب العضو إن تعذر الفحص (مثلاً فقد البوت الإشراف)
+            if failed:
+                continue
+            try:
+                if paid_forced_record(int(campaign), user_id, bool(joined)):
+                    await paid_forced_notify_done(context, int(campaign))
+            except Exception:
+                logger.exception("Paid forced record failed")
         if not joined:
             missing.append(item)
     if not missing:

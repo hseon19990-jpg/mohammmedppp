@@ -8,6 +8,8 @@ import html
 import math
 import re
 
+from telegram import LabeledPrice
+
 from telegram_bot.core import *
 from telegram_bot.store import (
     _fetch_partner_status_sync, _is_new_in_partner, _partner_conditions_missing,
@@ -23,9 +25,21 @@ TASK_MAX_MEMBERS = 100000
 TASK_STAR_CENTS = 1             # كل نجمة = 0.01$
 TASK_STARS_MAX = 10000          # حد فاتورة تيليجرام الواحدة
 
+FORCED_MIN_MEMBERS = 50         # الاشتراك الإجباري: أقل عدد
+FORCED_MAX_MEMBERS = 1200       # الاشتراك الإجباري: أكبر عدد
+FORCED_MISSING_CAP = 20000      # سقف سجل من ظهرت لهم القناة قبل الانضمام
+
 TASKS_DB = DATA_DIR / "task_channels.json"
 TOPUP_POLL_SECONDS = 15
 TOPUP_POLL_ROUNDS = 20
+
+
+def _is_forced(obj) -> bool:
+    return isinstance(obj, dict) and obj.get("kind") == "forced"
+
+
+def _limits(obj) -> tuple:
+    return (FORCED_MIN_MEMBERS, FORCED_MAX_MEMBERS) if _is_forced(obj) else (TASK_MIN_MEMBERS, TASK_MAX_MEMBERS)
 
 
 def _usd(milli: int) -> str:
@@ -122,6 +136,7 @@ async def tasks_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         (f"🚀 مهمة تفعيل ارشقلي (+{_usd(TASK_ACTIVATE_MILLI)})", "tasks_activate"),
         (f"📢 الانضمام بالقنوات (+{_usd(TASK_JOIN_MILLI)} لكل قناة)", "tasks_join"),
         ("➕ إضافة قناتي", "tasks_addch"),
+        ("🔒 الاشتراك الإجباري", "tasks_forced"),
         ("📊 قنواتي", "tasks_mych"),
         ("💳 شحن نقاط", "tasks_topup"),
         ("🔙 القائمة الرئيسية", "main_menu"),
@@ -214,6 +229,8 @@ async def tasks_activate_verify(update: Update, context: ContextTypes.DEFAULT_TY
 def _available_channels(uid: int, skip=()) -> list:
     out = []
     for ch in _load_tasks()["channels"].values():
+        if _is_forced(ch):
+            continue
         if ch.get("status") != "active" or int(ch.get("joined", 0)) >= int(ch.get("target", 0)):
             continue
         if int(ch.get("owner", 0)) == uid or uid in (ch.get("joined_users") or []):
@@ -345,18 +362,59 @@ async def tasks_addch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _show(update, context, text, [_back_tasks()])
 
 
+def _forced_slots_left() -> int:
+    """كم قناة اشتراك إجباري مدفوعة يمكن إضافتها الآن دون تجاوز حد القنوات الإجبارية."""
+    active = sum(1 for c in _load_tasks()["channels"].values()
+                 if _is_forced(c) and c.get("status") == "active")
+    return MAX_FORCED_CHANNELS - len(get_forced_channels()) - active
+
+
+async def tasks_forced(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    restriction = get_any_restriction_message(get_user(uid))
+    if restriction:
+        await _show(update, context, restriction, [_back_tasks()])
+        return
+    if _forced_slots_left() <= 0:
+        await _show(update, context,
+                    "⚠️ لا توجد أماكن شاغرة للاشتراك الإجباري حالياً. حاول لاحقاً.", [_back_tasks()])
+        return
+    context.user_data["task_flow"] = {"stage": "awaiting_channel", "kind": "forced"}
+    bot_name = getattr(context.bot, "username", "") or ""
+    text = (
+        "🔒 <b>الاشتراك الإجباري</b>\n\n"
+        "تصبح قناتك شرطاً للدخول: كل عضو جديد في البوت يجب أن ينضم إليها قبل استخدامه.\n"
+        "تنتهي الحملة تلقائياً عند اكتمال العدد المطلوب.\n\n"
+        f"1) أضف البوت {('@' + bot_name) if bot_name else ''} <b>مشرفاً</b> في قناتك (قناة عامة).\n"
+        "2) أرسل هنا رابط القناة أو @اسم_القناة.\n\n"
+        f"💵 كل عضو = <b>{_usd(TASK_MEMBER_PRICE_MILLI)}</b> (العضوان = نجمة واحدة = سنت).\n"
+        f"👥 من <b>{FORCED_MIN_MEMBERS}</b> إلى <b>{FORCED_MAX_MEMBERS:,}</b> عضو.\n"
+        "⚠️ إن أزلت البوت من الإشراف تُلغى الحملة."
+    )
+    await _show(update, context, text, [_back_tasks()])
+
+
+async def _restart_flow(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if _is_forced(context.user_data.get("task_flow")):
+        await tasks_forced(update, context)
+    else:
+        await tasks_addch(update, context)
+
+
 async def _show_count_screen(update: Update, context: ContextTypes.DEFAULT_TYPE):
     flow = context.user_data.get("task_flow") or {}
     flow["stage"] = "choose_count"
     context.user_data["task_flow"] = flow
     uid = update.effective_user.id
+    lo, hi = _limits(flow)
+    sizes = (50, 100, 200, 500, 1200) if _is_forced(flow) else (50, 100, 200, 500, 1000)
     buttons = [(f"👥 {n} عضو — ${_cost_cents(n) / 100:.2f}", f"tasks_addch_count:{n}")
-               for n in (50, 100, 200, 500, 1000)]
+               for n in sizes]
     buttons.append(("🔢 عدد آخر", "tasks_addch_custom"))
     buttons.append(_back_tasks())
     text = (
         f"✅ القناة: <b>{html.escape(str(flow.get('title') or flow.get('username')))}</b>\n\n"
-        f"اختر عدد الأعضاء المطلوب (كل عضو {_usd(TASK_MEMBER_PRICE_MILLI)}، أقل عدد {TASK_MIN_MEMBERS}).\n"
+        f"اختر عدد الأعضاء المطلوب (كل عضو {_usd(TASK_MEMBER_PRICE_MILLI)}، من {lo} إلى {hi:,}).\n"
         f"💰 رصيدك: <b>{_balance_text(uid)}</b>"
     )
     await _show(update, context, text, buttons)
@@ -370,7 +428,7 @@ async def _show_confirm_screen(update: Update, context: ContextTypes.DEFAULT_TYP
     uid = update.effective_user.id
     cost = _cost_cents(count)
     text = (
-        f"🧾 <b>تأكيد الحملة</b>\n\n"
+        f"🧾 <b>{'تأكيد الاشتراك الإجباري' if _is_forced(flow) else 'تأكيد الحملة'}</b>\n\n"
         f"📢 القناة: {html.escape(str(flow.get('title') or flow.get('username')))}\n"
         f"👥 الأعضاء: <b>{count}</b>\n"
         f"💵 التكلفة: <b>${cost / 100:.2f}</b>\n"
@@ -385,7 +443,7 @@ async def _show_confirm_screen(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def tasks_addch_again(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not (context.user_data.get("task_flow") or {}).get("chat_id"):
-        await tasks_addch(update, context)
+        await _restart_flow(update, context)
         return
     await _show_count_screen(update, context)
 
@@ -393,14 +451,15 @@ async def tasks_addch_again(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def tasks_addch_count(update: Update, context: ContextTypes.DEFAULT_TYPE):
     flow = context.user_data.get("task_flow") or {}
     if not flow.get("chat_id"):
-        await tasks_addch(update, context)
+        await _restart_flow(update, context)
         return
     try:
         count = int(update.callback_query.data.split(":", 1)[1])
     except (ValueError, IndexError):
         return
-    if not (TASK_MIN_MEMBERS <= count <= TASK_MAX_MEMBERS):
-        await _alert(update, f"أقل عدد {TASK_MIN_MEMBERS}.")
+    lo, hi = _limits(flow)
+    if not (lo <= count <= hi):
+        await _alert(update, f"العدد من {lo} إلى {hi:,}.")
         return
     await _show_confirm_screen(update, context, count)
 
@@ -408,12 +467,13 @@ async def tasks_addch_count(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def tasks_addch_custom(update: Update, context: ContextTypes.DEFAULT_TYPE):
     flow = context.user_data.get("task_flow") or {}
     if not flow.get("chat_id"):
-        await tasks_addch(update, context)
+        await _restart_flow(update, context)
         return
     flow["stage"] = "awaiting_count"
     context.user_data["task_flow"] = flow
+    lo, hi = _limits(flow)
     await _show(update, context,
-                f"🔢 أرسل عدد الأعضاء المطلوب (من {TASK_MIN_MEMBERS} إلى {TASK_MAX_MEMBERS:,}).",
+                f"🔢 أرسل عدد الأعضاء المطلوب (من {lo} إلى {hi:,}).",
                 [("🔙 رجوع", "tasks_addch_again")])
 
 
@@ -429,9 +489,18 @@ async def tasks_addch_pay(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     flow = context.user_data.get("task_flow") or {}
     if flow.get("stage") != "confirm" or not flow.get("chat_id") or not flow.get("count"):
-        await tasks_addch(update, context)
+        await _restart_flow(update, context)
         return
+    forced = _is_forced(flow)
     count = int(flow["count"])
+    lo, hi = _limits(flow)
+    if not (lo <= count <= hi):
+        await _alert(update, f"العدد من {lo} إلى {hi:,}.")
+        return
+    if forced and _forced_slots_left() <= 0:
+        await _show(update, context,
+                    "⚠️ لا توجد أماكن شاغرة للاشتراك الإجباري حالياً. حاول لاحقاً.", [_back_tasks()])
+        return
     cost = _cost_cents(count)
     if not await _bot_is_admin(context, int(flow["chat_id"])):
         await _alert(update, "⚠️ البوت ليس مشرفاً في القناة. أضفه مشرفاً ثم أعد المحاولة.")
@@ -452,7 +521,8 @@ async def tasks_addch_pay(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"⚠️ رصيدك لا يكفي. التكلفة ${cost / 100:.2f} ورصيدك {_balance_text(uid)}.",
                     [("💳 شحن نقاط", "tasks_topup"), ("🔢 تغيير العدد", "tasks_addch_again"), _back_tasks()])
         return
-    add_transaction(user_data, "debit", cost / 100, f"Task: promote channel @{flow.get('username')} ({count})")
+    add_transaction(user_data, "debit", cost / 100,
+                    f"Task: {'forced subscription' if forced else 'promote channel'} @{flow.get('username')} ({count})")
     save_user(uid, user_data)
     cid = int(data["next_id"])
     data["next_id"] = cid + 1
@@ -462,8 +532,16 @@ async def tasks_addch_pay(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "target": count, "joined": 0, "joined_users": [], "paid_cents": cost,
         "status": "active", "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    if forced:
+        data["channels"][str(cid)].update({"kind": "forced", "missing_users": []})
     _save_tasks(data)
     context.user_data.pop("task_flow", None)
+    if forced:
+        await _show(update, context,
+                    f"🔒 بدأ الاشتراك الإجباري لقناتك @{html.escape(flow['username'])} لـ <b>{count}</b> عضو.\n"
+                    "ستظهر القناة كشرط انضمام لكل عضو جديد في البوت حتى يكتمل العدد.",
+                    [("📊 قنواتي", "tasks_mych"), _back_tasks()])
+        return
     await _show(update, context,
                 f"🚀 بدأت حملة قناتك @{html.escape(flow['username'])} لـ <b>{count}</b> عضو.\n"
                 "ستظهر القناة للأعضاء في «الانضمام بالقنوات».",
@@ -482,7 +560,7 @@ async def tasks_mych(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     lines = ["📊 <b>قنواتي</b>\n"]
     for c in mine[:10]:
-        lines.append(f"• @{html.escape(c['username'])} — {c['joined']}/{c['target']} — "
+        lines.append(f"• {'🔒 ' if _is_forced(c) else ''}@{html.escape(c['username'])} — {c['joined']}/{c['target']} — "
                      f"{_STATUS_LABEL.get(c['status'], c['status'])}")
     await _show(update, context, "\n".join(lines), [("➕ إضافة قناتي", "tasks_addch"), _back_tasks()])
 
@@ -721,7 +799,7 @@ async def tasks_topup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "💳 <b>شحن نقاط</b>\n\n"
         f"كل ⭐ نجمة = <b>${TASK_STAR_CENTS / 100:.2f}</b>.\n"
-        "الدفع يتم داخل ارشقلي، ثم يعود الرصيد إليك هنا تلقائياً.\n"
+        "الدفع بالنجوم يتم هنا داخل البوت، ويُضاف الرصيد إليك فور نجاح الدفع.\n"
         "⚠️ لا يوجد استرجاع للنجوم بعد الدفع.\n\n"
         "اختر عدد النجوم:"
     )
@@ -732,47 +810,77 @@ async def tasks_topup(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _show_topup_link(update: Update, context: ContextTypes.DEFAULT_TYPE, stars: int):
+    """يرسل فاتورة نجوم تيليجرام من هذا البوت نفسه (دون أي بوت آخر)."""
     uid = update.effective_user.id
-    base = _strat_bot_base()
-    if not base or not get_task_link_key():
-        await _show(update, context, "⚠️ شحن النقاط غير متاح حالياً.", [_back_tasks()])
+    if not (1 <= stars <= TASK_STARS_MAX):
+        await _show(update, context, "⚠️ عدد النجوم غير صالح.", [_back_tasks()])
         return
-    text = (
-        f"💳 ستشحن <b>{stars}</b> نجمة = <b>${stars * TASK_STAR_CENTS / 100:.2f}</b>\n\n"
-        "1) اضغط الزر وادفع داخل ارشقلي\n"
-        "2) عد هنا، وسيُضاف الرصيد تلقائياً (أو اضغط «تحققت من الدفع»).\n"
-        "⚠️ لا يوجد استرجاع للنجوم بعد الدفع."
+    usd = stars * TASK_STAR_CENTS / 100
+    await _show(update, context,
+                f"💳 فاتورة شحن <b>{stars}</b> ⭐ = <b>${usd:.2f}</b>\n\n"
+                "اضغط زر الدفع في الفاتورة أدناه. يُضاف الرصيد تلقائياً بعد نجاح الدفع.\n"
+                "⚠️ لا يوجد استرجاع للنجوم بعد الدفع.",
+                [("🔙 رجوع", "tasks_topup")])
+    try:
+        await context.bot.send_invoice(
+            chat_id=update.effective_chat.id,
+            title="شحن نقاط",
+            description=f"شحن رصيد ${usd:.2f} مقابل {stars} نجمة",
+            payload=f"ebtopup:{uid}:{stars}",
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(f"{stars} نجمة", stars)],
+        )
+    except Exception:
+        logger.exception("Failed to send top-up invoice")
+        await context.bot.send_message(
+            update.effective_chat.id, "⚠️ تعذر إنشاء فاتورة الدفع الآن، حاول بعد قليل.")
+
+
+def _parse_topup_payload(payload: str):
+    """ebtopup:<uid>:<stars> → (uid, stars) أو None."""
+    parts = str(payload or "").split(":")
+    if len(parts) != 3 or parts[0] != "ebtopup" or not parts[1].isdigit() or not parts[2].isdigit():
+        return None
+    return int(parts[1]), int(parts[2])
+
+
+async def topup_precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.pre_checkout_query
+    parsed = _parse_topup_payload(query.invoice_payload)
+    ok = bool(
+        parsed
+        and parsed[0] == query.from_user.id
+        and 1 <= parsed[1] <= TASK_STARS_MAX
+        and query.currency == "XTR"
+        and int(query.total_amount) == parsed[1]
     )
-    await _show(update, context, text, [
-        InlineKeyboardButton(f"⭐ ادفع {stars} نجمة في ارشقلي", url=f"{base}?start=ebtopup_{stars}"),
-        ("🔄 تحققت من الدفع", "tasks_topup_check"),
-        ("🔙 رجوع", "tasks_topup"),
-    ])
-    if context.job_queue:
-        for job in context.job_queue.get_jobs_by_name(f"ebtopup_{uid}"):
-            job.schedule_removal()
-        context.job_queue.run_repeating(
-            _topup_poll_job, interval=TOPUP_POLL_SECONDS, first=TOPUP_POLL_SECONDS,
-            name=f"ebtopup_{uid}", data={"uid": uid, "left": TOPUP_POLL_ROUNDS})
+    if ok:
+        await query.answer(ok=True)
+    else:
+        await query.answer(ok=False, error_message="فاتورة غير صالحة، أعد المحاولة من البوت.")
 
 
-async def _topup_poll_job(context: ContextTypes.DEFAULT_TYPE):
-    job = context.job
-    data = job.data
-    stars = await claim_topups(context, int(data["uid"]))
-    if stars > 0:
-        job.schedule_removal()
-        try:
-            await context.bot.send_message(
-                int(data["uid"]),
-                f"✅ وصلت دفعتك: {stars} نجمة. أُضيف <b>${stars * TASK_STAR_CENTS / 100:.2f}</b> إلى رصيدك.",
-                parse_mode=ParseMode.HTML)
-        except Exception:
-            pass
+async def topup_successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    payment = update.message.successful_payment
+    parsed = _parse_topup_payload(payment.invoice_payload)
+    uid = update.effective_user.id
+    if not parsed or parsed[0] != uid or payment.currency != "XTR" or int(payment.total_amount) != parsed[1]:
+        logger.warning("Unexpected successful_payment payload for user %s", uid)
         return
-    data["left"] = int(data.get("left", 0)) - 1
-    if data["left"] <= 0:
-        job.schedule_removal()
+    stars = parsed[1]
+    charge_id = str(payment.telegram_payment_charge_id)
+    user_data = get_user(uid)
+    seen = [str(x) for x in (user_data.get("topup_charge_ids") or [])]
+    if charge_id in seen:
+        return  # دفعة مكررة: لا تُضاف مرتين
+    user_data["topup_charge_ids"] = (seen + [charge_id])[-300:]
+    _apply_credit(user_data, stars * TASK_STAR_CENTS, f"Top-up {stars} stars (in-bot)")
+    save_user(uid, user_data)
+    await update.message.reply_text(
+        f"✅ وصلت دفعتك: {stars} نجمة. أُضيف <b>${stars * TASK_STAR_CENTS / 100:.2f}</b> إلى رصيدك.\n"
+        f"💰 رصيدك: <b>{_balance_text(uid)}</b>",
+        parse_mode=ParseMode.HTML)
 
 
 async def tasks_topup_n(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -792,20 +900,65 @@ async def tasks_topup_custom(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def tasks_topup_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
     try:
-        await update.callback_query.answer("⏳ جاري التحقق...")
+        await update.callback_query.answer()
     except Exception:
         pass
-    stars = await claim_topups(context, uid)
-    if stars < 0:
-        await _alert(update, "⚠️ تعذر الاتصال بارشقلي الآن، حاول بعد قليل.")
-    elif stars == 0:
-        await _alert(update, "لم تصل دفعة بعد. أكمل الدفع في ارشقلي ثم أعد المحاولة.")
-    else:
-        await _show(update, context,
-                    f"✅ وصلت دفعتك: {stars} نجمة. أُضيف <b>${stars * TASK_STAR_CENTS / 100:.2f}</b> إلى رصيدك.\n"
-                    f"💰 رصيدك: <b>{_balance_text(uid)}</b>", [_back_tasks()])
+    await _show(update, context, f"💰 رصيدك: <b>{_balance_text(update.effective_user.id)}</b>",
+                [("💳 شحن نقاط", "tasks_topup"), _back_tasks()])
+
+
+# ==================== بوابة الاشتراك الإجباري المدفوع ====================
+def get_paid_forced_channels() -> list:
+    """القنوات الإجبارية المدفوعة النشطة بصيغة get_forced_channels مع معرّف الحملة."""
+    out = []
+    for ch in _load_tasks()["channels"].values():
+        if (_is_forced(ch) and ch.get("status") == "active"
+                and int(ch.get("joined", 0)) < int(ch.get("target", 0)) and ch.get("username")):
+            out.append({"channel": f"@{ch['username']}", "link": f"https://t.me/{ch['username']}",
+                        "_campaign": int(ch["id"])})
+    return out
+
+
+def paid_forced_record(campaign_id: int, uid: int, joined: bool) -> bool:
+    """يسجّل نتيجة فحص عضو. يُحتسب فقط من ظهرت له القناة وهو غير منضم ثم انضم لاحقاً.
+
+    يعيد True إذا اكتملت الحملة بهذا العضو.
+    """
+    data = _load_tasks()
+    ch = data["channels"].get(str(campaign_id))
+    if not _is_forced(ch) or ch.get("status") != "active":
+        return False
+    missing = ch.setdefault("missing_users", [])
+    if uid in (ch.get("joined_users") or []):
+        return False
+    if not joined:
+        if uid not in missing and len(missing) < FORCED_MISSING_CAP:
+            missing.append(uid)
+            _save_tasks(data)
+        return False
+    if uid not in missing:
+        return False  # كان منضماً قبل الحملة: لا يُحتسب
+    missing.remove(uid)
+    ch.setdefault("joined_users", []).append(uid)
+    ch["joined"] = int(ch.get("joined", 0)) + 1
+    done = ch["joined"] >= int(ch["target"])
+    if done:
+        ch["status"] = "completed"
+        ch["completed_at"] = datetime.now(timezone.utc).isoformat()
+        ch["missing_users"] = []
+    _save_tasks(data)
+    return done
+
+
+async def paid_forced_notify_done(context: ContextTypes.DEFAULT_TYPE, campaign_id: int):
+    ch = _load_tasks()["channels"].get(str(campaign_id)) or {}
+    try:
+        await context.bot.send_message(
+            int(ch["owner"]),
+            f"✅ اكتمل الاشتراك الإجباري لقناتك @{ch['username']}: {ch['joined']}/{ch['target']} عضو.")
+    except Exception:
+        pass
 
 
 # ==================== النصوص ====================
@@ -846,15 +999,19 @@ async def task_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                for c in _load_tasks()["channels"].values()):
             await reply("⚠️ هذه القناة لها حملة نشطة بالفعل.")
             return True
-        context.user_data["task_flow"] = {
+        new_flow = {
             "stage": "choose_count", "chat_id": int(chat.id),
             "username": chat.username, "title": chat.title or chat.username}
+        if _is_forced(flow):
+            new_flow["kind"] = "forced"
+        context.user_data["task_flow"] = new_flow
         await _show_count_screen(update, context)
         return True
 
     if stage == "awaiting_count":
-        if not text.isdigit() or not (TASK_MIN_MEMBERS <= int(text) <= TASK_MAX_MEMBERS):
-            await reply(f"⚠️ أرسل رقماً من {TASK_MIN_MEMBERS} إلى {TASK_MAX_MEMBERS:,}.")
+        lo, hi = _limits(flow)
+        if not text.isdigit() or not (lo <= int(text) <= hi):
+            await reply(f"⚠️ أرسل رقماً من {lo} إلى {hi:,}.")
             return True
         await _show_confirm_screen(update, context, int(text))
         return True
@@ -889,6 +1046,8 @@ async def tasks_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await tasks_join_next(update, context)
     elif data == "tasks_addch":
         await tasks_addch(update, context)
+    elif data == "tasks_forced":
+        await tasks_forced(update, context)
     elif data.startswith("tasks_addch_count:"):
         await tasks_addch_count(update, context)
     elif data == "tasks_addch_custom":
