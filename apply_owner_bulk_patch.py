@@ -32,30 +32,29 @@ def patch_numbers_import(text):
         raise LookupError("لم أجد سطر __all__ في نهاية numbers_import.py")
     text = text.replace(anchor, "\n" + _FUNCS_BLOCK + "\n" + anchor.lstrip("\n"), 1)
 
-    # 1) الأزرار الثلاثة داخل شاشة numo:owner (بعد حساب known_n/unknown_n).
+    # 1) الأزرار الثلاثة أسفل قائمة الدول، وتظهر فقط في مسار
+    #    👑 أرقام المالك ← ❓ 2FA مجهولة (owner=True, known=False)، تحت أزرار
+    #    الدول وزر «التالي/السابق» وفوق زر «🔙 رجوع».
     m = re.search(
-        r'(        label = "👑 أرقام المالك" if owner else "👥 أرقام الأعضاء"\n'
-        r'        buttons = \[\n'
-        r'            \(f"🔐 2FA معروفة \(\{known_n\}\)", f"numf:\{scope\}:known:0"\),\n'
-        r'            \(f"❓ 2FA مجهولة \(\{unknown_n\}\)", f"numf:\{scope\}:unknown:0"\),\n)'
-        r'(            \("🔙 الأرقام", "numbers_browse"\),\n'
-        r'        \]\n)',
+        r'(        if nav:\n'
+        r'            buttons\.append\(nav\)\n)'
+        r'(        buttons\.append\(\("🔙 رجوع", f"numo:\{scope\}"\)\)\n)',
         text,
     )
     if not m:
-        raise LookupError("لم أجد كتلة أزرار شاشة numo: في numbers_import.py")
+        raise LookupError("لم أجد كتلة أزرار شاشة numf: (قائمة الدول) في numbers_import.py")
     insertion = (
-        '        if owner:\n'
-        '            kick_n = len(_eligible_owner_unknown_kickable(subset_all))\n'
-        '            reset_n = len(_eligible_owner_unknown_resettable(subset_all))\n'
+        '        if owner and not known:\n'
+        '            kick_n = len(_eligible_owner_unknown_kickable(subset))\n'
+        '            reset_n = len(_eligible_owner_unknown_resettable(subset))\n'
         '            if kick_n:\n'
-        '                buttons.append((f"🚪 طرد كل الجلسات فقط للمجهولة ({kick_n})", "numownerbulk:kick:confirm"))\n'
+        '                buttons.append([("🚪 طرد كل الجلسات فقط للمجهولة ({})".format(kick_n), "numownerbulk:kick:confirm")])\n'
         '            if reset_n:\n'
-        '                buttons.append((f"🔐 إعادة 2FA فقط للمجهولة ({reset_n})", "numownerbulk:reset:confirm"))\n'
+        '                buttons.append([("🔐 إعادة 2FA فقط للمجهولة ({})".format(reset_n), "numownerbulk:reset:confirm")])\n'
         '            if reset_n:\n'
-        '                buttons.append((f"🚪🔐 طرد + إعادة 2FA للمجهولة ({reset_n})", "numownerbulk:both:confirm"))\n'
+        '                buttons.append([("🚪🔐 طرد + إعادة 2FA للمجهولة ({})".format(reset_n), "numownerbulk:both:confirm")])\n'
     )
-    text = text[: m.end(2)] + insertion + text[m.end(2):]
+    text = text[: m.end(1)] + insertion + text[m.end(1):]
 
     # 2) التوجيه: numownerbulk:<mode>:<confirm|go>
     router_anchor = '    if data.startswith("numkick:"):\n'
@@ -81,7 +80,7 @@ def patch_numbers_import(text):
                 parse_mode=ParseMode.MARKDOWN,
                 reply_markup=kb_vertical([
                     ("✅ نعم، نفّذ", f"numownerbulk:{mode}:go"),
-                    ("❌ إلغاء", "numo:owner"),
+                    ("❌ إلغاء", "numf:owner:unknown:0"),
                 ]))
             return
         if action == "go":
