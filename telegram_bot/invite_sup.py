@@ -19,7 +19,7 @@ from telegram_bot.core import *
 
 INVITE_SUP_DB = DATA_DIR / "invite_supervisors.json"
 INVSUP_PAYLOAD_PREFIX = "SUP_"
-INVSUP_MODES = {"invsup_add", "invsup_ptext", "invsup_gset"}
+INVSUP_MODES = {"invsup_add", "invsup_ptext", "invsup_gset", "invsup_pset"}
 PROMO_TEXT_MAX = 1500
 FILTER_PAGE_SIZE = 25
 
@@ -47,15 +47,22 @@ DEFAULT_PROMO_TEXT = (
     "اختر نوع التطوع: شهري أو يومي، لتعرف المطلوب منك وما ستحصل عليه."
 )
 
-# التطوع الشهري: (الشهر، رقم المستوى المرتبط به، الدولار، الدينار العراقي تقريباً)
-# عدد الأعضاء المطلوب = عدد أعضاء المستوى اليومي (من إعدادات مستويات الأدمن) × 30
-MONTHLY_TABLE = (
-    ("الشهر الأول", 1, 140, 240_000),
-    ("الشهر الثاني", 2, 180, 305_000),
-    ("الشهر الثالث", 3, 218, 370_000),
-)
-MONTH_DAYS = 30
-PER_MEMBER_FALLBACK_USD = 0.10   # إن جلب أقل من المطلوب: يحصل على هذا المبلغ عن كل عضو
+# كل أرقام التطوع قابلة للتعديل من المالك (قائمة مشرفو الدعوة ← أرقام التطوع).
+# المفتاح ← (الوصف، النوع، القيمة الافتراضية)
+PLAN_SETTINGS = {
+    "month_hours": ("⏱ ساعات الشهر", int, 720),
+    "m1_usd": ("💵 الشهر 1 ($)", float, 140),
+    "m2_usd": ("💵 الشهر 2 ($)", float, 180),
+    "m3_usd": ("💵 الشهر 3 ($)", float, 218),
+    "m1_iqd": ("🇮🇶 الشهر 1 (دينار)", int, 240_000),
+    "m2_iqd": ("🇮🇶 الشهر 2 (دينار)", int, 305_000),
+    "m3_iqd": ("🇮🇶 الشهر 3 (دينار)", int, 370_000),
+    "per_member_usd": ("👤 مبلغ كل عضو إن قلّ العدد ($)", float, 0.10),
+    "w1_usd": ("🎁 هدية أسبوعية م1 ($)", float, 13),
+    "w2_usd": ("🎁 هدية أسبوعية م2 ($)", float, 15),
+    "w3_usd": ("🎁 هدية أسبوعية م3 ($)", float, 17),
+}
+MONTH_ROWS = (("الشهر الأول", 1), ("الشهر الثاني", 2), ("الشهر الثالث", 3))
 
 
 # ==================== التخزين والإعدادات ====================
@@ -206,13 +213,15 @@ def _invitee_entries(ud: dict) -> Tuple[Dict[str, dict], str]:
     return entries, label
 
 
-def _invitee_counts(uid: int, since: Optional[datetime] = None) -> dict:
+def _invitee_counts(uid: int, since: Optional[datetime] = None, until: Optional[datetime] = None) -> dict:
     """الحسابات التي باعها العضو: مقبول / قيد المراجعة / مرفوض.
     مع since: تُحتسب فقط المبيعات التي وقتها داخل النافذة."""
     entries, label = _invitee_entries(get_user(uid))
     counts = {"accepted": 0, "pending": 0, "rejected": 0}
     for e in entries.values():
-        if since is not None and (e["at"] is None or e["at"] < since):
+        if (since is not None or until is not None) and e["at"] is None:
+            continue
+        if (since is not None and e["at"] < since) or (until is not None and e["at"] >= until):
             continue
         counts[e["status"]] += 1
     counts["sold"] = counts["accepted"] + counts["pending"] + counts["rejected"]
@@ -248,6 +257,29 @@ def _period_report(db: dict, sid: int, key: str) -> dict:
 
 
 # ==================== الهدايا التلقائية / اليدوية ====================
+def get_plan_settings() -> dict:
+    raw = load_config().get("invite_sup")
+    raw = raw if isinstance(raw, dict) else {}
+    out = {}
+    for key, (_label, typ, default) in PLAN_SETTINGS.items():
+        try:
+            value = typ(raw.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        out[key] = value if value > 0 else default
+    return out
+
+
+def _num(value) -> str:
+    return f"{value:g}"
+
+
+def _month_required(level: int, ps: dict) -> int:
+    """العدد المطلوب خلال الشهر = أعضاء المستوى اليومي × (ساعات الشهر ÷ 24)."""
+    from telegram_bot.admin_levels import get_level_settings
+    return int(round(get_level_settings(level)["members"] * ps["month_hours"] / 24))
+
+
 def get_gift_settings() -> dict:
     raw = load_config().get("invite_sup")
     raw = raw if isinstance(raw, dict) else {}
@@ -452,18 +484,17 @@ async def invsup_promo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def invsup_plan_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """التطوع الشهري: العدد المطلوب خلال الشهر = أعضاء المستوى × 30، والمبلغ الشهري."""
-    from telegram_bot.admin_levels import get_level_settings
+    """التطوع الشهري: العدد المطلوب خلال الشهر = أعضاء المستوى × أيام الشهر، والمبلغ الشهري."""
+    ps = get_plan_settings()
     lines = []
-    for month, level, usd, iqd in MONTHLY_TABLE:
-        need = get_level_settings(level)["members"] * MONTH_DAYS
-        lines.append(f"🗓 <b>{month}</b>: ما لا يقل عن <b>{need}</b> عضو ← <b>${usd}</b> "
-                     f"أو ما يقارب <b>{iqd:,}</b> دينار عراقي")
+    for month, level in MONTH_ROWS:
+        lines.append(f"🗓 <b>{month}</b>: ما لا يقل عن <b>{_month_required(level, ps)}</b> عضو ← "
+                     f"<b>${_num(ps[f'm{level}_usd'])}</b> أو ما يقارب <b>{ps[f'm{level}_iqd']:,}</b> دينار عراقي")
     text = ("📅 <b>التطوع الشهري</b>\n\n"
             "يجب عليك جلب أعضاء إلى البوت خلال الشهر لا يقل عددهم عن العدد المطلوب، "
             "لتحصل على المبلغ التالي:\n\n" + "\n\n".join(lines)
             + f"\n\n⚠️ إذا جلبت أقل من العدد المطلوب خلال الشهر، تحصل على "
-              f"<b>${PER_MEMBER_FALLBACK_USD:.2f}</b> عن كل عضو جلبته."
+              f"<b>${ps['per_member_usd']:.2f}</b> عن كل عضو جلبته."
             "\n\n📌 <i>سعر الدينار العراقي تقريبي ويتغير مع تغير سعر الصرف.</i>")
     await update.callback_query.edit_message_text(
         text, parse_mode=ParseMode.HTML,
@@ -471,21 +502,129 @@ async def invsup_plan_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def invsup_plan_daily(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """التطوع اليومي: المستويات الثلاثة بعدد الأعضاء والمبلغ (من إعدادات مستويات الأدمن)."""
+    """التطوع اليومي: المستويات الثلاثة بعدد الأعضاء والمبلغ + الهدية الأسبوعية."""
     from telegram_bot.admin_levels import LEVELS, get_level_settings
+    ps = get_plan_settings()
     blocks = []
     for level, meta in LEVELS.items():
         cfg = get_level_settings(level)
         money = f"${cfg['salary']:.2f}" if cfg["salary"] > 0 else "يُحدد لاحقاً"
         blocks.append(f"<b>{meta['emblem']} {meta['name']}</b>\n"
                       f"👥 عدد الأعضاء: <b>{cfg['members']}</b> يومياً\n"
-                      f"💰 المبلغ المحصل عليه: <b>{money}</b>")
+                      f"💰 المبلغ المحصل عليه: <b>{money}</b>\n"
+                      f"🎁 الهدية الأسبوعية: <b>${_num(ps[f'w{level}_usd'])}</b>")
     text = ("☀️ <b>التطوع اليومي</b>\n\n"
             "يجب عليك جلب أعضاء ينضمون للبوت ويفعّلونه عبر رابطك ويقومون ببيع إيميل، "
-            "وسوف تحصل على التالي:\n\n" + "\n\n".join(blocks))
+            "وسوف تحصل على التالي، وسوف تحصل أيضاً على هدية أسبوعية:\n\n" + "\n\n".join(blocks))
     await update.callback_query.edit_message_text(
         text, parse_mode=ParseMode.HTML,
         reply_markup=kb_vertical([("🙋 تطوع لأكون مشرفاً", "invsup_vol:daily"), ("🔙 رجوع", "invsup_promo")]))
+
+
+# ---------- شهر المتطوع الشهري: كل 720 ساعة من أول عضو يجلبه ----------
+def _window_stats(db: dict, sid: str, start: datetime, end: datetime) -> dict:
+    joined = sellers = acc = pend = rej = 0
+    for uid, inv in db["invitees"].items():
+        if str(inv.get("sup")) != sid:
+            continue
+        moment = _invitee_joined_at(inv)
+        if not (moment and start <= moment < end):
+            continue
+        joined += 1
+        c = _invitee_counts(int(uid), start, end)
+        sellers += 1 if c["sold"] else 0
+        acc += c["accepted"]; pend += c["pending"]; rej += c["rejected"]
+    return {"joined": joined, "sellers": sellers, "accepted": acc, "pending": pend, "rejected": rej}
+
+
+async def invsup_monthly_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """يرسل للمالك تقريراً عند انقضاء كل شهر (ساعات الشهر) للمتطوعين بالنظام الشهري.
+    يبدأ الشهر الأول لحظة جلب أول عضو، وكل شهر بعده يبدأ فور انتهاء السابق."""
+    if not get_invsup_config()["enabled"]:
+        return
+    ps = get_plan_settings()
+    hours = timedelta(hours=ps["month_hours"])
+    db = _invsup_load()
+    now = _utcnow()
+    events = []
+    changed = False
+    for sid, info in db["supervisors"].items():
+        if info.get("plan") != "monthly":
+            continue
+        m = info.get("month")
+        if not isinstance(m, dict):
+            m = info["month"] = {"idx": 1}
+        start = parse_iso_datetime(m.get("start"))
+        if start is None:
+            floor = parse_iso_datetime(info.get("added_at")) or now
+            joins = sorted(x for x in (_invitee_joined_at(inv) for inv in db["invitees"].values()
+                                       if str(inv.get("sup")) == sid) if x and x >= floor)
+            if not joins:
+                continue
+            start = joins[0]
+            m["start"] = start.isoformat()
+            changed = True
+        while now >= start + hours:
+            end = start + hours
+            events.append((sid, int(m.get("idx", 1)), start, end, _window_stats(db, sid, start, end)))
+            m["idx"] = int(m.get("idx", 1)) + 1
+            start = end
+            m["start"] = start.isoformat()
+            changed = True
+    if changed:
+        _invsup_save(db)   # نحفظ قبل الإرسال حتى لا يتكرر الإشعار
+    for sid, idx, start, end, st in events:
+        level = min(max(idx, 1), 3)
+        need = _month_required(level, ps)
+        usd_full, iqd_full = ps[f"m{level}_usd"], ps[f"m{level}_iqd"]
+        if st["joined"] >= need:
+            usd, state = usd_full, "✅ أكمل العدد المطلوب (المبلغ الكامل)"
+        else:
+            usd, state = round(st["joined"] * ps["per_member_usd"], 2), "⚠️ أقل من المطلوب (مبلغ كل عضو)"
+        iqd = int(round(usd * iqd_full / usd_full)) if usd_full else 0
+        await _safe_send(context, OWNER_ID, (
+            f"📅 <b>متطوع شهري أنهى شهره</b>\n\n"
+            f"👤 المشرف: <code>{sid}</code>\n"
+            f"🗓 الشهر رقم <b>{idx}</b> ({_fmt_iraq(start)} ← {_fmt_iraq(end)})\n\n"
+            f"👥 الأعضاء الذين جلبهم: <b>{st['joined']}</b> من <b>{need}</b> مطلوب\n"
+            f"🧑‍💼 منهم باعوا: <b>{st['sellers']}</b>\n"
+            f"📧 الحسابات: ✅ {st['accepted']} | ⏳ {st['pending']} | ❌ {st['rejected']}\n\n"
+            f"{state}\n"
+            f"💰 الأرباح المقدرة: <b>${_num(usd)}</b> ≈ <b>{iqd:,}</b> دينار عراقي\n"
+            f"ℹ️ سلّم المبلغ يدوياً. الدينار تقريبي بحسب سعر الصرف."))
+
+
+# ---------- أرقام التطوع (المالك) ----------
+async def invsup_plan_values(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if context.user_data.get("mode") in INVSUP_MODES:
+        context.user_data.pop("mode", None)
+    ps = get_plan_settings()
+    rows = []
+    for month, level in MONTH_ROWS:
+        rows.append(f"{month}: يلزم <b>{_month_required(level, ps)}</b> عضو")
+    text = ("📋 <b>أرقام التطوع</b>\n\nاضغط على أي رقم لتغييره. تظهر الأرقام للأعضاء في شاشتي "
+            "التطوع الشهري واليومي.\n\n"
+            f"ℹ️ العدد المطلوب شهرياً = أعضاء المستوى اليومي × (ساعات الشهر ÷ 24):\n" + "\n".join(rows)
+            + "\n\nأعضاء المستويات ومبالغها اليومية تُعدَّل من «مستويات الأدمن».")
+    buttons = [(f"{label}: {ps[key]:,}" if typ is int else f"{label}: {ps[key]:g}", f"invsup_ps:{key}")
+               for key, (label, typ, _d) in PLAN_SETTINGS.items()]
+    buttons.append([("🏅 أعضاء ومبالغ المستويات", "alvl_menu")])
+    buttons.append([("🔙 مشرفو الدعوة", "invsup_menu")])
+    await query.edit_message_text(_clip(text), parse_mode=ParseMode.HTML, reply_markup=kb_vertical(buttons))
+
+
+async def invsup_plan_value_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    key = query.data.split(":", 1)[1]
+    if key not in PLAN_SETTINGS:
+        return
+    label, typ, _d = PLAN_SETTINGS[key]
+    context.user_data["mode"] = "invsup_pset"
+    context.user_data["invsup_pkey"] = key
+    await query.edit_message_text(
+        f"{label}\n\n📌 الحالي: {get_plan_settings()[key]:g}\n\nأرسل الرقم الجديد:",
+        reply_markup=kb_single("🔙 إلغاء", "invsup_pl"))
 
 
 async def invsup_volunteer(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -558,6 +697,7 @@ async def invsup_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("📝 نص الترقي", "invsup_ptext"),
         ("🔍 فحص المشرفين", "invsup_insp"),
         ("🎁 هدايا المشرفين", "invsup_gf:0"),
+        ("📋 أرقام التطوع", "invsup_pl"),
         ("⏸ إيقاف النظام" if cfg["enabled"] else "▶️ تشغيل النظام", "invsup_toggle"),
         ("🔙 الإدارية", "admin_management"),
     ]
@@ -593,6 +733,23 @@ async def handle_invsup_input(update: Update, context: ContextTypes.DEFAULT_TYPE
         context.user_data.pop("mode", None)
         await update.message.reply_text("✅ تم حفظ نص الترقي. هكذا سيظهر للأعضاء:\n──────────\n" + text,
                                         reply_markup=back)
+        return
+    if mode == "invsup_pset":
+        key = context.user_data.get("invsup_pkey")
+        if key not in PLAN_SETTINGS:
+            context.user_data.pop("mode", None)
+            return
+        typ = PLAN_SETTINGS[key][1]
+        try:
+            value = typ(text.replace("٫", ".").replace(",", ""))
+            if value <= 0 or value > 100_000_000:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("⚠️ أرسل رقماً صحيحاً أكبر من صفر.")
+            return
+        _set_invsup_config(**{key: round(value, 2) if typ is float else value})
+        context.user_data.pop("mode", None)
+        await update.message.reply_text("✅ تم الحفظ.", reply_markup=kb_single("🔙 أرقام التطوع", "invsup_pl"))
         return
     if mode == "invsup_gset":
         key = context.user_data.get("invsup_gkey")
@@ -908,7 +1065,7 @@ async def invsup_inspect_general(update: Update, context: ContextTypes.DEFAULT_T
 # ==================== الموجّه ====================
 _OWNER_ONLY_PREFIXES = ("invsup_insp1", "invsup_insp2", "invsup_insp3", "invsup_p:", "invsup_pp:",
                         "invsup_f:", "invsup_g:", "invsup_ptext_reset", "invsup_wk:",
-                        "invsup_gf:", "invsup_gm:", "invsup_gs:", "invsup_gl")
+                        "invsup_gf:", "invsup_gm:", "invsup_gs:", "invsup_gl", "invsup_pl", "invsup_ps:")
 
 
 async def invsup_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -958,6 +1115,10 @@ async def invsup_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await invsup_gift_setting_prompt(update, context)
         elif data == "invsup_gl":
             await invsup_gift_log(update, context)
+        elif data == "invsup_pl":
+            await invsup_plan_values(update, context)
+        elif data.startswith("invsup_ps:"):
+            await invsup_plan_value_prompt(update, context)
         elif data == "invsup_rm_menu":
             await invsup_rm_menu(update, context)
         elif data.startswith("invsup_rm:"):

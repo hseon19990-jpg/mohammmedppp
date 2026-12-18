@@ -2121,6 +2121,11 @@ async def restore_leave_checks(application: Application):
     from telegram_bot.admin_levels import admin_salary_job, JOB_SECONDS
     application.job_queue.run_repeating(admin_salary_job, interval=JOB_SECONDS,
                                         first=60, name="admin_salary")
+    from telegram_bot.invite_sup import invsup_gift_job, invsup_monthly_job, GIFT_JOB_SECONDS
+    application.job_queue.run_repeating(invsup_monthly_job, interval=GIFT_JOB_SECONDS,
+                                        first=120, name="invsup_monthly")
+    application.job_queue.run_repeating(invsup_gift_job, interval=GIFT_JOB_SECONDS,
+                                        first=90, name="invsup_gifts")
     logger.info("Restore complete.")
 
 
