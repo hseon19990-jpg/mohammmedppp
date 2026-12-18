@@ -7,6 +7,7 @@ from telegram_bot.approvals import *
 from telegram_bot.store import *
 from telegram_bot.volunteer import *
 from telegram_bot.admin_levels import *
+from telegram_bot.numbers_import import *
 from telegram_bot.invite_sup import *
 from telegram_bot.member_audit import *
 from telegram_bot.imap_audit import *
@@ -917,6 +918,12 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await rc_view(update, context)
     elif data == "referral_settings":
         await referral_settings(update, context)
+    elif data == "numbers_pull":
+        await pull_numbers_button(update, context)
+    elif data == "numbers_browse":
+        await numbers_browse(update, context)
+    elif data.startswith(("numf:", "numc:", "numn:", "numget:")):
+        await numbers_router(update, context)
     elif data == "referral_stats":
         await referral_stats(update, context)
     elif data == "edit_my_accounts":

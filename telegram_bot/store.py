@@ -1754,6 +1754,7 @@ async def referral_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
                ("🌐 رابط API للبوت الأول", "set_ref2_api"),
                ("👤 حساب الإحالة الثاني", "set_ref2_referrer"),
                ("🔑 مفتاح المهام والشحن", "set_ref2_taskkey"),
+               ("📥 سحب الأرقام", "numbers_pull"),
                ("🏆 مسابقة الإحالات", "rc_menu"),
                ("📊 إحصائيات", "referral_stats"),
                ("🔙 إعدادات المالك", "owner_panel")]
