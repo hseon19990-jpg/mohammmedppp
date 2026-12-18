@@ -922,7 +922,7 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await pull_numbers_button(update, context)
     elif data == "numbers_browse":
         await numbers_browse(update, context)
-    elif data.startswith(("numo:", "numf:", "numc:", "numn:", "numget:", "numkick:")):
+    elif data.startswith(("numo:", "numf:", "numc:", "numn:", "numget:", "numkick:", "numbulkkick:")):
         await numbers_router(update, context)
     elif data == "referral_stats":
         await referral_stats(update, context)
