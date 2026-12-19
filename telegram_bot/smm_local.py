@@ -462,13 +462,17 @@ async def smm_admin_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     active = sum(1 for s in services if s.get("active", True))
     panels = all_panels()
     keys = "\n".join(f"{'✅' if panel_key(p) else '❌'} {html.escape(panels[p]['name'])}" for p in sorted(panels))
+    pending_margin = sum(1 for s in services if s.get("src") is not None and not s.get("margin_applied"))
+    buttons = [("🌐 API مواقع الرشق", "smm_adm_pn"), ("➕ إضافة خدمة", "smm_adm_add")]
+    if pending_margin:
+        buttons.append((f"💲 تطبيق هامش 10% على المستورد قديماً ({pending_margin})", "smm_adm_margin"))
+    buttons.append(("📋 الخدمات", "smm_adm_list:0"))
+    buttons.append(("🔙 لوحة المالك", "owner_panel"))
     await _show(update, context,
                 "🚀 <b>خدمات الرشق</b>\n\n"
                 f"📦 الخدمات: <b>{len(services)}</b> (مفعّلة: {active})\n\n"
                 f"🔑 مواقع الرشق:\n{keys}",
-                [("🌐 API مواقع الرشق", "smm_adm_pn"),
-                 ("📥 سحب الخدمات", "smm_adm_pull"), ("➕ إضافة خدمة", "smm_adm_add"),
-                 ("📋 الخدمات", "smm_adm_list:0"), ("🔙 لوحة المالك", "owner_panel")])
+                buttons)
 
 
 _EXPORT_ERRORS = {
@@ -479,6 +483,25 @@ _EXPORT_ERRORS = {
     "http": "ستارت ردّ بخطأ. راجع سجله.",
     "bad_payload": "ردّ ستارت غير مفهوم. تأكد من تحديث ستارت.",
 }
+
+
+async def smm_admin_apply_margin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """تطبيق هامش 10% مرة واحدة على الخدمات المستوردة قديماً من ستارت (قبل حذفه)،
+    بما إنه ما عاد فيه سحب حي يجدّد أسعارها. آمن يُضغط أكثر من مرة: كل خدمة تُعلَّم
+    بعد تعديلها (margin_applied) حتى ما تتضاعف الزيادة لو انضغط الزر مرة ثانية."""
+    data = _db()
+    updated = 0
+    for s in data["services"].values():
+        if s.get("src") is not None and not s.get("margin_applied"):
+            s["ppp"] = _with_margin_ppp(s.get("ppp"))
+            s["margin_applied"] = True
+            updated += 1
+    if updated:
+        _save(data)
+    await _show(update, context,
+                (f"✅ تم تطبيق هامش 10% على <b>{updated}</b> خدمة مستوردة سابقاً من ستارت." if updated
+                 else "ℹ️ لا توجد خدمات تحتاج تطبيق الهامش."),
+                [_back_menu()])
 
 
 async def smm_admin_pull(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -706,18 +729,30 @@ async def _ask_max(update, context, flow):
                 [(f"✅ استخدم ({mx})", "smm_adm_use:max"), _back_menu()])
 
 
+def _with_margin(rate: float) -> float:
+    """سعر البيع المقترح: سعر الموقع + هامش ربح ثابت 10% (لا أكثر ولا أقل)."""
+    return round(float(rate or 0) * 1.10, 4)
+
+
+def _with_margin_ppp(ppp) -> float:
+    """نفس هامش 10%، لكن مباشرة على price_per_point المخزّن (أي وحدة سعر)."""
+    return round(float(ppp or 0) * 1.10, 4)
+
+
 async def _ask_price(update, context, flow):
     try:
         rate = float(flow["info"].get("rate", 0))
     except (TypeError, ValueError):
         rate = 0.0
+    suggested = _with_margin(rate)
     flow["stage"] = "price"
-    flow["suggested"] = rate
+    flow["suggested"] = suggested
     context.user_data["mode"] = "smm_add"
     await _show(update, context,
-                f"💰 سعر الموقع: <b>${rate}</b> لكل 1000.\n"
-                "أرسل <b>سعر البيع بالدولار لكل 1000 وحدة</b>، أو اضغط الزر لاستخدام سعر الموقع نفسه:",
-                [(f"✅ استخدم (${rate})", "smm_adm_use:price"), _back_menu()])
+                f"💰 سعر الموقع: <b>${rate:g}</b> لكل 1000.\n"
+                f"السعر المقترح بهامش 10%: <b>${suggested:g}</b> لكل 1000.\n\n"
+                "أرسل <b>سعر البيع بالدولار لكل 1000 وحدة</b>، أو اضغط الزر لاستخدام السعر المقترح (+10%):",
+                [(f"✅ استخدم (${suggested:g})", "smm_adm_use:price"), _back_menu()])
 
 
 async def _save_new_service(update, context, flow, usd_per_1000: float):
@@ -860,6 +895,8 @@ async def smm_admin_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await smm_panels_router(update, context, name, arg)
     elif name == "smm_adm_pull":
         await smm_admin_pull(update, context)
+    elif name == "smm_adm_margin":
+        await smm_admin_apply_margin(update, context)
     elif name == "smm_adm_add":
         await smm_admin_add_start(update, context)
     elif name == "smm_adm_list":
