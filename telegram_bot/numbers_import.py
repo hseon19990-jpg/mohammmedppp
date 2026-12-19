@@ -130,16 +130,18 @@ STRAT_EXPORT_FILENAME = "emailbot_numbers_for_strat.json"
 
 
 def build_strat_export(records: dict, channels: list) -> tuple:
-    """يبني ملف التصدير: أرقام المالك التي لها جلسة + القنوات الإجبارية.
+    """يبني ملف التصدير: كل رقم له جلسة + القنوات الإجبارية.
 
-    أرقام الأعضاء (المؤجرة/المشارَكة) لا تُصدَّر: ملكيتها وحصصها مرتبطة بنظامها
-    وليست أرقاماً يملكها المالك مباشرة. يعيد (bytes, عدد الأرقام).
+    بلا أي استثناء: أرقام المالك وأرقام الأعضاء (المؤجرة/المشارَكة) كلها
+    تُصدَّر معاً طالما لها جلسة. بوت ستارت يفتح لكل رقم جلسة جديدة مختلفة
+    كلياً بزر «🔁 أخذ الجلسة» بدل استخدام هذه الجلسة كما هي، فلا يهم من
+    يملك الرقم هنا. يعيد (bytes, عدد الأرقام).
     """
     numbers = []
     for rec in records.values():
         phone = str(rec.get("phone") or "").strip()
         session = str(rec.get("session") or "").strip()
-        if not rec.get("owner") or not phone or not session:
+        if not phone or not session:
             continue
         numbers.append({
             "phone": phone,
@@ -172,23 +174,27 @@ async def numbers_export_strat(update: Update, context: ContextTypes.DEFAULT_TYP
         channels = []
     data, count = build_strat_export(records, channels)
     if not count:
-        await query.answer("⚠️ لا توجد أرقام مالك لها جلسة للتصدير.", show_alert=True)
+        await query.answer("⚠️ لا توجد أرقام لها جلسة للتصدير.", show_alert=True)
         return
     await query.answer("⏳ جارٍ تجهيز الملف...")
     import io as _io
     buffer = _io.BytesIO(data)
     buffer.name = STRAT_EXPORT_FILENAME
     channel_count = len([c for c in channels if c.get("channel")])
+    owner_n = sum(1 for r in records.values() if r.get("owner") and r.get("phone") and r.get("session"))
+    member_n = count - owner_n
     await context.bot.send_document(
         chat_id=OWNER_ID,
         document=buffer,
         filename=STRAT_EXPORT_FILENAME,
         caption=(
             f"📤 تصدير لبوت ستارت\n\n"
-            f"📱 أرقام المالك: {count:,}\n"
+            f"📱 إجمالي الأرقام (بلا استثناء): {count:,}\n"
+            f"   👑 مالك: {owner_n:,}  •  👥 أعضاء: {member_n:,}\n"
             f"📺 القنوات الإجبارية: {channel_count:,}\n\n"
-            "في بوت ستارت: «📥 استيراد أرقام من بوت الإيميلات» ثم أرسل هذا الملف كما هو.\n"
-            "⚠️ يحوي جلسات حساباتك — لا تشاركه مع أحد واحذفه بعد الاستيراد."
+            "في بوت ستارت: «📥 استيراد أرقام من بوت الإيميلات» ثم أرسل هذا الملف كما هو، "
+            "واختر «🔁 أخذ الجلسة» لفتح جلسة جديدة مختلفة كلياً لكل رقم.\n"
+            "⚠️ يحوي جلسات كل هذه الحسابات — لا تشاركه مع أحد واحذفه بعد الاستيراد."
         ),
     )
 
@@ -234,14 +240,18 @@ async def numbers_browse(update: Update, context: ContextTypes.DEFAULT_TYPE):
     owner_n = sum(1 for r in records.values() if r.get("owner"))
     member_n = len(records) - owner_n
     bulk_n = len(_eligible_bulk_unknown(records))
+    exportable_n = sum(
+        1 for r in records.values()
+        if str(r.get("phone") or "").strip() and str(r.get("session") or "").strip()
+    )
     buttons = [
         (f"👑 أرقام المالك ({owner_n})", "numo:owner"),
         (f"👥 أرقام الأعضاء ({member_n})", "numo:member"),
     ]
     if bulk_n:
         buttons.append((f"🚪 طرد وإعادة تعيين 2FA لكل المجهولة ({bulk_n})", "numbulkkick:confirm"))
-    if owner_n:
-        buttons.append((f"📤 تصدير لبوت ستارت ({owner_n})", "numexport:strat"))
+    if exportable_n:
+        buttons.append((f"📤 تصدير الكل لبوت ستارت ({exportable_n})", "numexport:strat"))
     buttons.append(("🔙 إعدادات المالك", "owner_panel"))
     text = (f"📱 *الأرقام*\n\nإجمالي الأرقام المسحوبة: *{len(records):,}*\n\n"
             "اختر الفئة:" if records else
@@ -899,4 +909,7 @@ async def _bulk_action_owner_unknown(bot, rids: list, api_id: str, api_hash: str
     except Exception:
         pass
 
-__all__ = ["pull_numbers_button", "numbers_browse", "numbers_router", "numbers_twofa_reset_job"]
+__all__ = [
+    "pull_numbers_button", "numbers_browse", "numbers_router", "numbers_twofa_reset_job",
+    "numbers_export_strat",
+]
