@@ -1654,12 +1654,18 @@ def get_active_restriction_message(user_data: dict) -> Optional[str]:
 
 
 def get_points_freeze_message(user_data: dict) -> Optional[str]:
-    """تقييد النقاط بسبب رشق الإحالات: لا إشعار عند التقييد، والرسالة تظهر فقط عند محاولة الصرف."""
+    """تقييد النقاط (رشق إحالات أو مغادرة محالين): لا إشعار عند التقييد، والرسالة تظهر فقط عند محاولة الصرف."""
     info = user_data.get("points_frozen")
     if not (isinstance(info, dict) and info):
         return None
-    return ("🚫 <b>تم رفض العملية</b>\n\n"
-            "لقد لاحظنا عملية رشق في الإحالات، لذلك لا يمكنك استخدام النقاط حالياً.\n"
+    kinds = {str(r.get("kind")) for r in (info.get("reasons") or []) if isinstance(r, dict)}
+    if kinds == {"left"}:
+        why = "لقد لاحظنا خروج عدد من الأعضاء الذين دعوتهم من البوت بعد وصول نقاط الإحالة، لذلك لا يمكنك استخدام النقاط حالياً."
+    elif kinds == {"flood"} or not kinds:
+        why = "لقد لاحظنا عملية رشق في الإحالات، لذلك لا يمكنك استخدام النقاط حالياً."
+    else:
+        why = "لقد لاحظنا نشاطاً مشبوهاً في إحالاتك، لذلك لا يمكنك استخدام النقاط حالياً."
+    return ("🚫 <b>تم رفض العملية</b>\n\n" + why + "\n"
             "<i>تواصل مع المالك لمراجعة حسابك.</i>")
 
 

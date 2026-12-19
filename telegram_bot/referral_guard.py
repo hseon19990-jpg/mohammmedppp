@@ -28,6 +28,10 @@ RG_EVENTS_CAP = 5000
 RG_PAGE_SIZE = 15
 RG_INSPECT_STEP = "rg_inspect_input"
 RG_REFUND_STEP = "rg_refund_input"
+RG_LOGCHAT_STEP = "rg_logchat_input"
+RG_LEFT_LIMIT = 1               # عدد المحالين الذين غادروا بعد وصول النقاط قبل تقييد المحيل (config: rg_left_limit)
+RG_LEFT_WINDOW = 86400          # المغادرة تُحتسب إن حصلت خلال هذه المدة من وصول النقاط (ثانية)
+RG_RECENT_PAGE = 8
 _IRAQ_TZ = timezone(timedelta(hours=3))
 
 RG_EMOJIS = [  # فواكه وخضروات: (الإيموجي, الاسم مع «ال»)
@@ -46,7 +50,7 @@ def _state() -> dict:
     global _STATE
     if _STATE is None:
         data = load_json(GUARD_DB)
-        for key in ("users", "events", "forced", "flow", "frozen", "payments", "codes"):
+        for key in ("users", "events", "forced", "flow", "frozen", "payments", "codes", "watch"):
             if not isinstance(data.get(key), dict):
                 data[key] = {}
         _STATE = data
@@ -178,18 +182,49 @@ def get_points_freeze_info(user_data: dict) -> Optional[dict]:
     return info if isinstance(info, dict) and info else None
 
 
-def freeze_points(user_id: int, reason: str) -> bool:
-    """تقييد صامت لاستخدام النقاط. يعيد True إن كان التقييد جديداً."""
+def add_freeze_reason(user_id: int, text: str, kind: str = "manual",
+                      uids: Optional[List[int]] = None, merge: bool = False) -> str:
+    """يقيّد النقاط ويسجّل السبب (يمكن تعدد الأسباب).
+
+    يعيد: new (تقييد جديد) | added (سبب إضافي لعضو مقيّد) | updated (تحديث سبب موجود).
+    """
     user = get_user(user_id)
-    if get_points_freeze_info(user):
-        return False
-    info = {"at": datetime.now(timezone.utc).isoformat(), "reason": reason}
+    info = get_points_freeze_info(user)
+    state = "new"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if info:
+        info = dict(info)
+        state = "added"
+        if not isinstance(info.get("reasons"), list) or not info["reasons"]:
+            info["reasons"] = [{"kind": "legacy", "text": str(info.get("reason") or "—"),
+                                "at": time.time(), "uids": []}]
+    else:
+        info = {"at": now_iso, "reason": text, "reasons": []}
+    reasons = list(info["reasons"])
+    existing = next((r for r in reasons if merge and r.get("kind") == kind), None)
+    if existing is not None:
+        existing.update({"text": text, "at": time.time(), "uids": list(uids or [])})
+        state = "updated" if state == "added" else state
+    else:
+        reasons.append({"kind": kind, "text": text, "at": time.time(), "uids": list(uids or [])})
+    del reasons[:-50]
+    info["reasons"] = reasons
+    distinct = []
+    for r in reasons:
+        if r.get("text") and r["text"] not in distinct:
+            distinct.append(r["text"])
+    info["reason"] = " + ".join(distinct)[:300]
     user["points_frozen"] = info
     save_user(user_id, user)
     st = _state()
     st["frozen"][str(user_id)] = info
     _save()
-    return True
+    return state
+
+
+def freeze_points(user_id: int, reason: str) -> bool:
+    """تقييد صامت لاستخدام النقاط. يعيد True إن كان التقييد جديداً."""
+    return add_freeze_reason(user_id, reason, kind="manual") == "new"
 
 
 def unfreeze_points(user_id: int) -> bool:
@@ -207,14 +242,16 @@ async def _flood_action(context: ContextTypes.DEFAULT_TYPE, referrer_id: int,
                         hit: Tuple[int, int], at: float) -> None:
     count, secs = hit
     st = _state()
+    flagged: List[int] = []
     for ev in st["events"].get(str(referrer_id), []):
         if 0 <= at - float(ev.get("at", 0)) <= secs:
             ev["flag"] = 1
+            flagged.append(int(ev.get("uid", 0)))
     _save()
     if referrer_id == OWNER_ID:
         return
-    reason = f"{count} إحالات خلال {_dur(secs)}"
-    if not freeze_points(referrer_id, reason):
+    reason = f"رشق: {count} إحالات خلال {_dur(secs)}"
+    if add_freeze_reason(referrer_id, reason, kind="flood", uids=flagged) != "new":
         return
     try:
         await context.bot.send_message(
@@ -224,7 +261,8 @@ async def _flood_action(context: ContextTypes.DEFAULT_TYPE, referrer_id: int,
             "قُيّدت نقاطه بصمت (لم يُبلَّغ). سيُرفض صرفها حتى ترفع التقييد.",
             parse_mode=ParseMode.HTML,
             reply_markup=_kb([[("🔬 فحص إحالاته", f"rg_ins:{referrer_id}:0"),
-                               ("🔓 رفع التقييد", f"rg_unfreeze:{referrer_id}")]]))
+                               ("❓ السبب", f"rg_why:{referrer_id}")],
+                              [("🔓 رفع التقييد", f"rg_unfreeze:{referrer_id}")]]))
     except Exception:
         logger.exception("Could not notify owner about flood")
 
@@ -259,6 +297,7 @@ async def _register_referral(update: Update, context: ContextTypes.DEFAULT_TYPE)
     events.append({"uid": uid, "at": joined_at, "done": 0, "flag": 0})
     del events[:-RG_EVENTS_CAP]
     _save()
+    await _notify_watch(context, referrer_id, uid, "joined")
     hit = _flood_hit([float(e["at"]) for e in events], joined_at)
     if hit:
         await _flood_action(context, referrer_id, hit, joined_at)
@@ -412,6 +451,8 @@ async def _finish(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         hit = _flood_hit(done_times, now)
         if hit:
             await _flood_action(context, int(referrer_id), hit, now)
+        await _notify_referral_groups(context, uid, int(referrer_id))
+        await _notify_watch(context, int(referrer_id), uid, "done")
         text = "✅ تم التحقق بنجاح واحتُسبت الإحالة لصديقك. أهلاً بك!"
     elif result == "invalid":
         _save()
@@ -583,6 +624,13 @@ async def _drop_forced_channel(context: ContextTypes.DEFAULT_TYPE, channel: str,
 
 async def rg_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     event = update.my_chat_member
+    if event is not None and event.chat.type == "private":
+        if event.new_chat_member.status in ("kicked", "left"):
+            try:
+                await _on_user_left_bot(context, int(event.chat.id))
+            except Exception:
+                logger.exception("referral left-bot handling failed")
+        return
     if not event or event.new_chat_member.status in ("administrator", "creator"):
         return
     for item in list(get_forced_channels()):
@@ -604,17 +652,308 @@ async def rg_admin_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             await _drop_forced_channel(context, channel, "فحص دوري")
 
 
+# ==================== إشعارات الإحالات (الجروبات + المراقبة) ====================
+def get_ref_log_chat() -> str:
+    return str(load_config().get("ref_log_group") or "").strip()
+
+
+def _log_targets() -> List[str]:
+    """جروب وصول الإحالات + جروب الطلبات + جروب الأرقام (إشعارات الشراء 1 و2) بلا تكرار."""
+    ch1, ch2 = get_configured_purchase_channels()
+    targets: List[str] = []
+    for item in (get_ref_log_chat(), ch1, ch2):
+        item = str(item or "").strip()
+        if item and item not in targets:
+            targets.append(item)
+    return targets
+
+
+def _person(uid: int) -> str:
+    rec = _state()["users"].get(str(uid)) or {}
+    name = tg_html_escape(rec.get("name") or "—")
+    uname = rec.get("username") or ""
+    uname_txt = f"@{tg_html_escape(uname)}" if uname and uname != "none" else "بلا يوزر"
+    return f"{name} ({uname_txt})\n🆔 <code>{uid}</code>"
+
+
+async def _notify_referral_groups(context: ContextTypes.DEFAULT_TYPE, uid: int, referrer_id: int) -> None:
+    """عند اكتمال إحالة: يصل للجروبات منو المفعّل وآيديه ومنو المحيل وآيديه."""
+    text = ("🎉 <b>إحالة جديدة مفعّلة</b>\n\n"
+            f"👤 <b>المفعّل:</b> {_person(uid)}\n\n"
+            f"🤝 <b>المحيل:</b> {_person(referrer_id)}\n\n"
+            f"⏰ {_fmt_time(time.time())}")
+    markup = _kb([[("🔬 فحص المحيل", f"rg_ins:{referrer_id}:0")]])
+    for chat_id in _log_targets():
+        try:
+            await context.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        except Exception:
+            logger.warning("Could not send referral notice to %s", chat_id)
+
+
+async def _notify_watch(context: ContextTypes.DEFAULT_TYPE, referrer_id: int, uid: int, stage: str) -> None:
+    """العضو تحت المراقبة: كل إحالة جديدة تصل للمالك."""
+    if str(referrer_id) not in _state()["watch"]:
+        return
+    head = "👁 <b>مراقبة:</b> دخل شخص برابط إحالته" if stage == "joined" else "👁 <b>مراقبة:</b> أكمل إحالته وانحسبت"
+    text = (f"{head}\n\n🤝 المحيل: {_person(referrer_id)}\n\n👤 المُحال: {_person(uid)}\n\n"
+            f"⏰ {_fmt_time(time.time())}")
+    try:
+        await context.bot.send_message(OWNER_ID, text, parse_mode=ParseMode.HTML,
+                                       reply_markup=_kb([[("🔬 فحص", f"rg_ins:{referrer_id}:0")]]))
+    except Exception:
+        logger.exception("Could not notify owner about watched referral")
+
+
+# ==================== مغادرة المُحال بعد وصول النقاط ====================
+async def _on_user_left_bot(context: ContextTypes.DEFAULT_TYPE, uid: int) -> None:
+    """المُحال حظر البوت/غادر: إن كان ذلك بعد وصول نقاط المحيل نقيّد نقاط المحيل حتى يسمح المالك."""
+    user = get_user(uid)
+    ref2 = user.get("ref2")
+    if not isinstance(ref2, dict) or ref2.get("status") != "paid":
+        return
+    referrer_id = ref2.get("referrer") or ref2.get("referrer_id")
+    if not referrer_id:
+        return
+    referrer_id = int(referrer_id)
+    st = _state()
+    now = time.time()
+    events = st["events"].setdefault(str(referrer_id), [])
+    ev = next((e for e in events if int(e.get("uid", 0)) == uid), None)
+    if ev is None:
+        try:
+            paid_at = datetime.fromisoformat(str(ref2.get("paid_at"))).timestamp()
+        except (TypeError, ValueError):
+            paid_at = 0
+        ev = {"uid": uid, "at": paid_at or now, "done": paid_at, "flag": 0}
+        events.append(ev)
+    if ev.get("left"):
+        return
+    ev["left"] = now
+    _save()
+    if referrer_id == OWNER_ID or not ev.get("done"):
+        return
+    if now - float(ev["done"]) > RG_LEFT_WINDOW:
+        return
+    recent = [e for e in events
+              if e.get("left") and e.get("done") and 0 <= float(e["left"]) - float(e["done"]) <= RG_LEFT_WINDOW]
+    try:
+        limit = max(1, int(load_config().get("rg_left_limit") or RG_LEFT_LIMIT))
+    except (TypeError, ValueError):
+        limit = RG_LEFT_LIMIT
+    if len(recent) < limit:
+        return
+    uids = [int(e["uid"]) for e in recent]
+    text = f"خروج {len(uids)} من المُحالين من البوت بعد وصول نقاط الإحالة"
+    state = add_freeze_reason(referrer_id, text, kind="left", uids=uids, merge=True)
+    if state == "updated":
+        return
+    try:
+        await context.bot.send_message(
+            OWNER_ID,
+            f"🚪 <b>تقييد نقاط بسبب مغادرة محالين</b>\n\nالعضو: {_label(referrer_id)}\n"
+            f"السبب: {text}\nنقاطه مقيّدة حتى تسمح له.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=_kb([[("❓ السبب", f"rg_why:{referrer_id}"),
+                               ("🔬 فحص", f"rg_ins:{referrer_id}:0")],
+                              [("🔓 رفع التقييد", f"rg_unfreeze:{referrer_id}")]]))
+    except Exception:
+        logger.exception("Could not notify owner about left referrals")
+
+
+async def rg_why(update: Update, context: ContextTypes.DEFAULT_TYPE, member_id: int) -> None:
+    """زر «السبب»: أسباب تقييد العضو مع المحالين المعنيين."""
+    info = get_points_freeze_info(get_user(member_id))
+    rows = [[("🔬 فحص", f"rg_ins:{member_id}:0")]]
+    if not info:
+        await _reply(update, context, f"🔓 العضو {_label(member_id)} غير مقيّد.", _kb(rows + [[("🔙 رجوع", "rg_frozen")]]))
+        return
+    icons = {"flood": "🚩", "left": "🚪", "manual": "✋", "legacy": "ℹ️"}
+    reasons = info.get("reasons") or [{"kind": "legacy", "text": info.get("reason", "—"), "uids": []}]
+    lines = [f"❓ <b>سبب التقييد</b> — {_label(member_id)}", "",
+             f"🕒 قُيّد منذ: {_fmt_time(datetime.fromisoformat(info['at']).timestamp()) if info.get('at') else '—'}",
+             f"📌 عدد الأسباب: <b>{len(reasons)}</b>", ""]
+    events = {int(e.get("uid", 0)): e for e in _state()["events"].get(str(member_id), [])}
+    for i, r in enumerate(reasons, 1):
+        lines.append(f"{i}) {icons.get(r.get('kind'), '•')} <b>{tg_html_escape(r.get('text', ''))}</b>")
+        if r.get("at"):
+            lines.append(f"   🕒 {_fmt_time(r['at'])}")
+        uids = [int(x) for x in (r.get("uids") or [])]
+        for u in uids[:10]:
+            ev = events.get(u, {})
+            extra = ""
+            if ev.get("done"):
+                extra += f" — وصلت النقاط {_fmt_time(ev['done'])}"
+            if ev.get("left"):
+                extra += f" — غادر {_fmt_time(ev['left'])}"
+            lines.append(f"   • {_label(u)}{extra}")
+        if len(uids) > 10:
+            lines.append(f"   … و{len(uids) - 10} آخرين")
+        lines.append("")
+    rows.append([("🔓 رفع التقييد", f"rg_unfreeze:{member_id}")])
+    rows.append([("🔙 المقيّدون", "rg_frozen")])
+    await _reply(update, context, "\n".join(lines)[:3900], _kb(rows))
+
+
+# ==================== آخر المشاركين + المراقبة ====================
+async def rg_recent(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int) -> None:
+    items = []
+    for rid, evs in _state()["events"].items():
+        for e in evs:
+            items.append((float(e.get("at", 0)), int(e.get("uid", 0)), int(rid), e))
+    items.sort(key=lambda x: -x[0])
+    pages = max(1, (len(items) + RG_RECENT_PAGE - 1) // RG_RECENT_PAGE)
+    page = max(0, min(page, pages - 1))
+    chunk = items[page * RG_RECENT_PAGE:(page + 1) * RG_RECENT_PAGE]
+    lines = ["🕒 <b>آخر المشاركين (الإحالات)</b>", "", f"الإجمالي: <b>{len(items)}</b> — اضغط على المحيل لفحصه ومراقبته", ""]
+    rows: List[list] = []
+    if not chunk:
+        lines.append("لا توجد إحالات مسجّلة بعد.")
+    for at, uid, rid, e in chunk:
+        icon = "🚪" if e.get("left") else ("🚩" if e.get("flag") else ("✅" if e.get("done") else "⏳"))
+        lines.append(f"{icon} {_label(uid)}\n   ← محيله: {_label(rid)} — {_fmt_time(at)}")
+        rows.append([(f"🔬 فحص المحيل {rid}", f"rg_ins:{rid}:0")])
+    lines.append("\n✅ اكتملت  ⏳ لم تكتمل  🚪 غادر  🚩 مشبوه")
+    if pages > 1:
+        lines.append(f"صفحة {page + 1}/{pages}")
+    nav = []
+    if page > 0:
+        nav.append(("◀️ الأحدث", f"rg_recent:{page - 1}"))
+    if page + 1 < pages:
+        nav.append(("الأقدم ▶️", f"rg_recent:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([("🔄 تحديث", f"rg_recent:{page}"), ("🔙 رجوع", "rg_panel")])
+    await _reply(update, context, "\n".join(lines)[:3900], _kb(rows))
+
+
+async def rg_watch_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE, member_id: int) -> None:
+    st = _state()
+    if st["watch"].pop(str(member_id), None) is None:
+        st["watch"][str(member_id)] = {"since": time.time()}
+        await _ans(update.callback_query, "👁 تم تفعيل المراقبة: كل إحالاته الجاية توصلك.", True)
+    else:
+        await _ans(update.callback_query, "👁 أُوقفت المراقبة.")
+    _save()
+    await _show_inspect(update, context, member_id, 0)
+
+
+async def rg_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    watch = _state()["watch"]
+    if not watch:
+        await _reply(update, context, "👁 لا يوجد أعضاء تحت المراقبة.\nافتح فحص أي عضو واضغط «مراقبة إحالاته الجاية».",
+                     _kb([[("🕒 آخر المشاركين", "rg_recent:0"), ("🔙 رجوع", "rg_panel")]]))
+        return
+    lines = ["👁 <b>الأعضاء تحت المراقبة</b>", ""]
+    rows: List[list] = []
+    for uid, info in list(watch.items())[:30]:
+        lines.append(f"• {_label(int(uid))} — منذ {_fmt_time((info or {}).get('since', 0))}")
+        rows.append([(f"🔬 {uid}", f"rg_ins:{uid}:0"), (f"🛑 إيقاف {uid}", f"rg_watch:{uid}")])
+    rows.append([("🔙 رجوع", "rg_panel")])
+    await _reply(update, context, "\n".join(lines)[:3900], _kb(rows))
+
+
+# ==================== عدّاد أكثر المحيلين (24 ساعة) ====================
+async def rg_top24(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    now = time.time()
+    day = 86400
+    rows_data = []
+    for rid, evs in _state()["events"].items():
+        done = sum(1 for e in evs if e.get("done") and now - float(e["done"]) <= day)
+        joined = sum(1 for e in evs if now - float(e.get("at", 0)) <= day)
+        left = sum(1 for e in evs if e.get("left") and now - float(e["left"]) <= day)
+        if done or joined:
+            rows_data.append((done, joined, left, int(rid)))
+    rows_data.sort(key=lambda x: (-x[0], -x[1]))
+    lines = ["🏆 <b>أكثر المحيلين — آخر 24 ساعة</b>", ""]
+    buttons: List[list] = []
+    if not rows_data:
+        lines.append("لا توجد إحالات خلال آخر 24 ساعة.")
+    medals = ["🥇", "🥈", "🥉"]
+    for i, (done, joined, left, rid) in enumerate(rows_data[:15]):
+        medal = medals[i] if i < 3 else f"{i + 1}."
+        lines.append(f"{medal} {_label(rid)}\n   ✅ مكتملة: <b>{done}</b> — دخلوا: {joined}" + (f" — 🚪 غادروا: {left}" if left else ""))
+        if i < 5:
+            buttons.append([(f"🔬 {rid}", f"rg_ins:{rid}:0")])
+    lines.append(f"\n🕒 حتى {_fmt_time(now)}")
+    buttons.append([("🔄 تحديث", "rg_top24"), ("🔙 رجوع", "rg_panel")])
+    await _reply(update, context, "\n".join(lines)[:3900], _kb(buttons))
+
+
+# ==================== جروب وصول الإحالات + وصف البوت ====================
+async def rg_logchat_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    context.user_data["step"] = RG_LOGCHAT_STEP
+    current = get_ref_log_chat()
+    await _reply(update, context,
+                 "📣 <b>جروب وصول الإحالات</b>\n\n"
+                 f"الحالي: <code>{tg_html_escape(current) if current else 'غير مضبوط'}</code>\n\n"
+                 "1) أضف يوزر البوت للجروب (يفضّل مشرف)\n"
+                 "2) أرسل هنا آيدي الجروب (مثل <code>-1001234567890</code>) أو @يوزر\n\n"
+                 "كل إحالة تكتمل تصل إلى هذا الجروب وإلى جروب الطلبات وجروب الأرقام، "
+                 "وفيها المفعّل وآيديه والمحيل وآيديه.",
+                 _kb([[("🗑 إزالة الجروب", "rg_logchat_off")], [("🔙 رجوع", "rg_panel")]]))
+
+
+async def handle_rg_logchat_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.effective_user.id != OWNER_ID:
+        return
+    context.user_data.pop("step", None)
+    chat_id = normalize_chat_id(update.message.text or "")
+    back = _kb([[("🔙 رجوع", "rg_panel")]])
+    if not chat_id or not (chat_id.startswith("@") or chat_id.lstrip("-").isdigit()):
+        await update.message.reply_text("⚠️ المعرف غير صحيح.", reply_markup=back)
+        return
+    try:
+        await context.bot.send_message(chat_id, "✅ تم ربط هذا الجروب لاستقبال إشعارات الإحالات.")
+    except Exception as exc:
+        await update.message.reply_text(
+            f"⚠️ ما قدرت أرسل للجروب ({tg_html_escape(str(exc))[:120]}).\nتأكد أن البوت داخل الجروب ثم أعد المحاولة.",
+            parse_mode=ParseMode.HTML, reply_markup=back)
+        return
+    config = load_config()
+    config["ref_log_group"] = chat_id
+    save_config(config)
+    await update.message.reply_text(f"✅ حُفظ جروب وصول الإحالات: {chat_id}", reply_markup=back)
+
+
+async def rg_logchat_off(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    config = load_config()
+    config.pop("ref_log_group", None)
+    save_config(config)
+    await _ans(update.callback_query, "🗑 أُزيل الجروب.")
+    await rg_panel(update, context)
+
+
+async def rg_clear_desc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """الكتابة الكبيرة قبل زر Start هي وصف البوت في تيليجرام؛ نمسحها من هنا."""
+    ok = True
+    try:
+        await context.bot.set_my_description("")
+        await context.bot.set_my_short_description("")
+    except Exception:
+        ok = False
+        logger.exception("Could not clear bot description")
+    await _ans(update.callback_query, "🧹 تم مسح وصف البوت." if ok else "⚠️ تعذر المسح، جرّب /setdescription من BotFather.", True)
+    await rg_panel(update, context)
+
+
 # ==================== لوحة المالك ====================
 async def rg_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("step", None)
     st = _state()
+    log_chat = get_ref_log_chat()
     await _reply(update, context,
                  "🛡 <b>حماية الإحالات والنجوم</b>\n\n"
                  f"🔒 أعضاء نقاطهم مقيّدة: <b>{len(st['frozen'])}</b>\n"
+                 f"👁 تحت المراقبة: <b>{len(st['watch'])}</b>\n"
+                 f"📣 جروب الإحالات: <code>{tg_html_escape(log_chat) if log_chat else 'غير مضبوط'}</code>\n"
                  "قاعدة الرشق: 5 إحالات/دقيقة أو 10/5 دقائق أو 15/10 دقائق.",
-                 _kb([[("🔬 فحص إحالات عضو", "rg_inspect")],
+                 _kb([[("🕒 آخر المشاركين", "rg_recent:0")],
+                      [("🏆 أكثر المحيلين (24 ساعة)", "rg_top24")],
+                      [("🔬 فحص إحالات عضو", "rg_inspect"), ("👁 المراقَبون", "rg_watchlist")],
                       [("🔒 المقيّدون", "rg_frozen")],
+                      [("📣 جروب وصول الإحالات", "rg_logchat")],
                       [("📊 فحص الاشتراك الإجباري", "rg_forced_stats")],
+                      [("🧹 مسح وصف البوت (كتابة Start)", "rg_cleardesc")],
                       [("↩️ إرجاع النجوم", "rg_refund")],
                       [("🔙 لوحة المالك", "owner_panel")]]))
 
@@ -651,6 +990,11 @@ async def _show_inspect(update: Update, context: ContextTypes.DEFAULT_TYPE, memb
              f"⏳ لم يكتمل تحققهم: <b>{len(events) - done}</b>",
              f"🚩 مشبوهون (رشق): <b>{flagged}</b>",
              f"💰 أرباح الإحالات: <code>${float(user.get('referral_earnings', 0.0) or 0.0):.2f}</code>"]
+    left_n = sum(1 for e in events if e.get("left"))
+    if left_n:
+        lines.append(f"🚪 غادروا البوت: <b>{left_n}</b>")
+    if str(member_id) in _state()["watch"]:
+        lines.append("👁 <b>تحت المراقبة</b> — إحالاته الجاية توصلك")
     if frozen:
         lines.append(f"🔒 النقاط مقيّدة — {tg_html_escape(frozen.get('reason', ''))}")
     lines.append("")
@@ -658,9 +1002,10 @@ async def _show_inspect(update: Update, context: ContextTypes.DEFAULT_TYPE, memb
     if not chunk:
         lines.append("لا توجد إحالات مسجّلة.")
     for ev in chunk:
-        icon = "🚩" if ev.get("flag") else ("✅" if ev.get("done") else "⏳")
+        icon = "🚪" if ev.get("left") else ("🚩" if ev.get("flag") else ("✅" if ev.get("done") else "⏳"))
         done_txt = f" ← أكمل {_fmt_time(ev['done'])}" if ev.get("done") else ""
-        lines.append(f"{icon} {_label(int(ev['uid']))} — {_fmt_time(ev.get('at'))}{done_txt}")
+        left_txt = f" ← غادر {_fmt_time(ev['left'])}" if ev.get("left") else ""
+        lines.append(f"{icon} {_label(int(ev['uid']))} — {_fmt_time(ev.get('at'))}{done_txt}{left_txt}")
     if pages > 1:
         lines.append(f"\nصفحة {page + 1}/{pages}")
     nav = []
@@ -669,7 +1014,9 @@ async def _show_inspect(update: Update, context: ContextTypes.DEFAULT_TYPE, memb
     if page + 1 < pages:
         nav.append(("التالي ▶️", f"rg_ins:{member_id}:{page + 1}"))
     rows = [nav] if nav else []
-    rows.append([("🔓 رفع التقييد", f"rg_unfreeze:{member_id}")] if frozen
+    watching = str(member_id) in _state()["watch"]
+    rows.append([("🛑 إيقاف المراقبة" if watching else "👁 مراقبة إحالاته الجاية", f"rg_watch:{member_id}")])
+    rows.append([("🔓 رفع التقييد", f"rg_unfreeze:{member_id}"), ("❓ السبب", f"rg_why:{member_id}")] if frozen
                 else [("🔒 تقييد النقاط", f"rg_freeze:{member_id}")])
     rows.append([("🔬 عضو آخر", "rg_inspect"), ("🔙 رجوع", "rg_panel")])
     text = "\n".join(lines)
@@ -685,7 +1032,8 @@ async def rg_frozen_list(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     rows: List[list] = []
     for uid, info in list(frozen.items())[:30]:
         lines.append(f"• {_label(int(uid))} — {tg_html_escape((info or {}).get('reason', ''))}")
-        rows.append([(f"🔬 {uid}", f"rg_ins:{uid}:0"), (f"🔓 رفع {uid}", f"rg_unfreeze:{uid}")])
+        rows.append([(f"❓ السبب {uid}", f"rg_why:{uid}"), (f"🔬 {uid}", f"rg_ins:{uid}:0"),
+                     (f"🔓 رفع {uid}", f"rg_unfreeze:{uid}")])
     rows.append([("🔙 رجوع", "rg_panel")])
     await _reply(update, context, "\n".join(lines)[:3900], _kb(rows))
 
@@ -895,6 +1243,22 @@ async def rg_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _show_inspect(update, context, int(uid), int(page))
     elif data == "rg_frozen":
         await rg_frozen_list(update, context)
+    elif data.startswith("rg_why:"):
+        await rg_why(update, context, int(data.partition(":")[2]))
+    elif data.startswith("rg_recent:"):
+        await rg_recent(update, context, int(data.partition(":")[2] or 0))
+    elif data.startswith("rg_watch:"):
+        await rg_watch_toggle(update, context, int(data.partition(":")[2]))
+    elif data == "rg_watchlist":
+        await rg_watchlist(update, context)
+    elif data == "rg_top24":
+        await rg_top24(update, context)
+    elif data == "rg_logchat":
+        await rg_logchat_prompt(update, context)
+    elif data == "rg_logchat_off":
+        await rg_logchat_off(update, context)
+    elif data == "rg_cleardesc":
+        await rg_clear_desc(update, context)
     elif data.startswith("rg_unfreeze:") or data.startswith("rg_freeze:"):
         uid = int(data.partition(":")[2])
         if data.startswith("rg_unfreeze:"):

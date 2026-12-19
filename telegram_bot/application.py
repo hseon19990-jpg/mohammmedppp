@@ -268,6 +268,9 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if step == "rg_inspect_input":
         from telegram_bot.referral_guard import handle_rg_inspect_input
         await handle_rg_inspect_input(update, context); return
+    if step == "rg_logchat_input":
+        from telegram_bot.referral_guard import handle_rg_logchat_input
+        await handle_rg_logchat_input(update, context); return
     if step == "rg_refund_input":
         from telegram_bot.referral_guard import handle_rg_refund_input
         await handle_rg_refund_input(update, context); return
