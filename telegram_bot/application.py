@@ -1190,6 +1190,9 @@ def main():
     app.add_handler(ChatMemberHandler(task_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(task_chat_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(router))
+    from telegram.ext import TypeHandler
+    from telegram_bot.referral_guard import rg_mark_activity
+    app.add_handler(TypeHandler(Update, rg_mark_activity), group=-6)   # يرصد استخدام المحال للبوت
 
     # ════════════════════════════════════════════════════════════
     # 🔐 كشف تلقائي لأي جلسة تُرسَل (نص، كابشن، أو ملف بأي امتداد) من
