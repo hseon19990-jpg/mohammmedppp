@@ -1778,6 +1778,12 @@ async def schedule_leave_check(context: ContextTypes.DEFAULT_TYPE, user_id: int,
         name=job_name)
 
 
+# أخطاء الفحص الثاني المؤقتة (شبكة/غير معروف) لا ترفض الإيميل فوراً: نعيد المحاولة أولاً
+RECHECK_TRANSIENT_CATEGORIES = ("network", "unknown")
+RECHECK_MAX_RETRIES = 3
+RECHECK_RETRY_SECONDS = 3600
+
+
 async def check_leave_status(context: ContextTypes.DEFAULT_TYPE):
     job_data = context.job.data
     user_id = job_data["user_id"]
@@ -1850,6 +1856,16 @@ async def check_leave_status(context: ContextTypes.DEFAULT_TYPE):
     if account is None or account.get("leave_confirmed", False):
         return
     if not recheck["imap_ok"]:
+        retries = int(account.get("recheck_retries", 0) or 0)
+        if recheck.get("category") in RECHECK_TRANSIENT_CATEGORIES and retries < RECHECK_MAX_RETRIES:
+            account["recheck_retries"] = retries + 1
+            accounts[account_idx] = account
+            user_data["approved_accounts"] = accounts
+            save_user(user_id, user_data)
+            await schedule_leave_check(
+                context, user_id, email,
+                (datetime.now(timezone.utc) + timedelta(seconds=RECHECK_RETRY_SECONDS)).isoformat())
+            return
         user_data["hold_balance"] = clamp_money(float(user_data.get("hold_balance", 0.0)) - price)
         accounts.pop(account_idx)
         user_data["approved_accounts"] = accounts
