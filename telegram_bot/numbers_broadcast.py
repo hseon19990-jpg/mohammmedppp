@@ -473,10 +473,13 @@ async def numpick_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def _set_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int, found: list) -> None:
+    """يحدّد حسابات هذا التدفق من شاشة الاختيار (أزرار عدد جاهز أو تأشير
+    يدوي). بلا حد أقصى هنا — الحد الأقصى (10) خاص فقط بكتابة الأرقام
+    يدوياً بخانة نصية، وليس باختيار 100 أو الكل من القائمة."""
     flow = _FLOWS.get(owner_id)
     if not flow:
         return
-    flow["accounts"] = list(found)[:_MAX_ACCOUNTS]
+    flow["accounts"] = list(found)
     await _ask_message(update, context, owner_id)
 
 
