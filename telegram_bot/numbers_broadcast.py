@@ -9,6 +9,7 @@
 """
 
 import asyncio
+import re
 import random
 
 from telegram_bot.core import *
@@ -24,6 +25,7 @@ _PICK_PAGE_SIZE = 15
 
 NB_MSG_STEP = "numbc_msg_input"
 NB_LIST_STEP = "numbcm_list_input"
+NB_COUNT_STEP = "numbcn_input"
 
 # حالة كل مالك أثناء هذا التدفق (عميل Telethon حي + قائمة المحادثات المؤشَّرة
 # للحساب الحالي + طابور بقية الأرقام عند وضع «عدة أرقام»). لا تُحفظ على
@@ -465,8 +467,9 @@ async def _show_pick(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_i
     if nav:
         rows.append(nav)
     rows.append([("🚀 كل المحادثات (طقة واحدة)", "numbsel:allgo")])
-    rows.append([("🕘 آخر 10", "numbsel:last:10"), ("🕘 آخر 100", "numbsel:last:100")])
-    rows.append([("🕘 آخر 500", "numbsel:last:500"), ("🕘 آخر 1000", "numbsel:last:1000")])
+    rows.append([("🕘 آخر 5", "numbsel:last:5"), ("🕘 آخر 10", "numbsel:last:10")])
+    rows.append([("🕘 آخر 100", "numbsel:last:100"), ("🕘 آخر 1000", "numbsel:last:1000")])
+    rows.append([("🔢 عدد أو نطاق مخصص (50 أو 10-50)", "numbsel:custom")])
     rows.append([("✅ تحديد الكل", "numbsel:all"), ("◻️ إلغاء الكل", "numbsel:none")])
     label = f"➡️ متابعة ({len(selected)} مُحدَّد)" if flow["mode"] == "single" else f"➡️ إرسال لهذا الرقم ({len(selected)} مُحدَّد)"
     rows.append([(label, "numbnext")])
@@ -476,7 +479,7 @@ async def _show_pick(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_i
     text = (f"📨 <b>رسالة من رقم {tg_html_escape(flow['phone'])}</b>\n\n"
             f"عدد محادثاته: <b>{len(dialogs)}</b> — صفحة {page + 1}/{pages}\n"
             f"مُحدَّد حالياً: <b>{len(selected)}</b>\n\n"
-            "أشّر على من تريد إرسال الرسالة له، أو اختر «آخر 10 / 100 / 500 / 1000» أو «تحديد الكل».")
+            "أشّر على من تريد إرسال الرسالة له، أو اختر «آخر 5 / 10 / 100 / 1000» أو «عدد مخصص» (مثلاً 50)، ثم اضغط إرسال.")
     query = update.callback_query
     if query and not fresh:
         try:
@@ -531,6 +534,23 @@ async def numbc_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if data == "numbsel:allgo":          # تحديد كل المحادثات + المتابعة مباشرة بضغطة واحدة
         flow["selected"] = set(range(len(flow["dialogs"])))
         data = "numbnext"
+
+    if data == "numbsel:custom":
+        await query.answer()
+        context.user_data["step"] = NB_COUNT_STEP
+        await query.edit_message_text(
+            f"🔢 عدد محادثات هذا الرقم: <b>{len(flow['dialogs'])}</b> (الأحدث مراسلةً أولاً)\n\n"
+            "أرسل <b>عدداً</b> لأختار آخر محادثاتك بهذا العدد، مثلاً <code>50</code>\n"
+            "أو <b>نطاقاً</b> من رقم إلى رقم، مثلاً <code>10-50</code> (من الشخص 10 إلى الشخص 50).\n"
+            "أو أرسل <code>الكل</code>.",
+            parse_mode=ParseMode.HTML, reply_markup=_kb([[("↩️ رجوع للقائمة", "numbsel:back")]]))
+        return
+
+    if data == "numbsel:back":
+        context.user_data.pop("step", None)
+        await query.answer()
+        await _show_pick(update, context, owner_id)
+        return
 
     if data.startswith("numbsel:last:"):
         try:
@@ -601,6 +621,45 @@ async def handle_numbc_msg_input(update: Update, context: ContextTypes.DEFAULT_T
         await _begin_next_account(update, context, owner_id)
         return
     await _send_confirm_text(update, context, owner_id)
+
+
+def _parse_count_or_range(text: str, total: int):
+    """يحوّل نص المالك إلى (من، إلى) بترقيم يبدأ من 1 (الأحدث مراسلةً = 1). None إن لم يُفهم."""
+    t = (text or "").strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    if t.casefold() in {"الكل", "كل", "all"}:
+        return 1, total
+    m = re.fullmatch(r"(\d+)\s*[-–—~:]\s*(\d+)", t)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        if a > b:
+            a, b = b, a
+        return max(1, a), min(b, total)
+    if re.fullmatch(r"\d+", t):
+        return 1, min(int(t), total)
+    return None
+
+
+async def handle_numbc_count_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    owner_id = update.effective_user.id
+    flow = _FLOWS.get(owner_id)
+    if not flow:
+        context.user_data.pop("step", None)
+        await update.message.reply_text("⚠️ انتهت صلاحية هذا التدفق، ابدأ من جديد.")
+        return
+    total = len(flow["dialogs"])
+    parsed = _parse_count_or_range(update.message.text or "", total)
+    if not parsed or parsed[0] > total or parsed[1] < 1:
+        await update.message.reply_text(
+            f"⚠️ لم أفهم. أرسل عدداً بين 1 و{total} مثل 50، أو نطاقاً مثل 10-50، أو الكل.")
+        return                                   # يبقى الـ step لإعادة المحاولة
+    context.user_data.pop("step", None)
+    start, end = parsed
+    flow["selected"] = set(range(start - 1, end))
+    flow["page"] = 0
+    await update.message.reply_text(
+        f"✅ تم تحديد <b>{len(flow['selected'])}</b> محادثة (من {start} إلى {end}).",
+        parse_mode=ParseMode.HTML)
+    await _show_pick(update, context, owner_id, fresh=True)
 
 
 async def _send_confirm_text(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:

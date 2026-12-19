@@ -156,6 +156,49 @@ async def _safe_send(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str
         logger.warning("invsup: could not message %s", chat_id)
 
 
+# ==================== إشعارات المشرف (دخول شخص / أول بيع) ====================
+INVSUP_JOIN_MSG = "🎉 مبارك! لقد دخل شخص جديد عبر رابطك."
+INVSUP_SALE_MSG = "💰 مبارك! لقد قام أحد الأشخاص الذين دعوتهم ببيع إيميل، وستحصل على نقاطك."
+
+
+async def _invsup_notify(context: ContextTypes.DEFAULT_TYPE, user_id: int, sale: bool) -> None:
+    """يرسل للمشرف إشعار دخول المدعو (مرة واحدة)، ثم إشعار أول بيع له (مرة واحدة).
+    إشعار البيع لا يصل قبل إشعار الدخول؛ وإن لم يكن الدخول قد أُشعر به يُرسل أولاً."""
+    try:
+        if not get_invsup_config()["enabled"]:
+            return
+        db = _invsup_load()
+        info = db["invitees"].get(str(user_id))
+        if not isinstance(info, dict):
+            return
+        sid = info.get("sup")
+        if str(sid) not in db["supervisors"]:
+            return
+        changed = False
+        if not info.get("join_notified"):
+            info["join_notified"] = True
+            changed = True
+            await _safe_send(context, int(sid), INVSUP_JOIN_MSG)
+        if sale and not info.get("sale_notified"):
+            info["sale_notified"] = True
+            changed = True
+            await _safe_send(context, int(sid), INVSUP_SALE_MSG)
+        if changed:
+            _invsup_save(db)
+    except Exception:
+        logger.exception("invsup notify failed for %s", user_id)
+
+
+async def invsup_notify_join(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> None:
+    """يُستدعى بعد /start: إن كان المستخدم مدعواً عبر رابط مشرف ولم يُشعَر المشرف بعد."""
+    await _invsup_notify(context, user_id, sale=False)
+
+
+async def invsup_notify_first_sale(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> None:
+    """يُستدعى بعد كل عملية بيع؛ يُرسل الإشعار لأول بيع فقط."""
+    await _invsup_notify(context, user_id, sale=True)
+
+
 # ==================== الإحصاءات (نظام 24 ساعة متحرك) ====================
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)

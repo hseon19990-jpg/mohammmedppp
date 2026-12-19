@@ -70,8 +70,8 @@ def extract_emails(text: str, allow_bare: bool = False) -> List[str]:
     """يستخرج حتى 3 إيميلات. allow_bare: يقبل اسم مستخدم فقط (مثل john.smith) ويضيف gmail.com."""
     found = []
     for m in EMAIL_RE.findall(text or ""):
-        e = normalize_email(m)
-        if e not in found:
+        e = clean_email(m)
+        if normalize_email(e) not in {normalize_email(x) for x in found}:
             found.append(e)
     if not found and allow_bare:
         token = (text or "").strip()
@@ -208,6 +208,7 @@ def diagnose_email(uid: int, email: str) -> str:
     """يشرح حالة إيميل واحد من سجلات العضو نفسه. نص عادي جاهز للإرسال (بلغة العضو)."""
     lang = _lang(uid)
     L = _T[lang]
+    shown_email = clean_email(email)
     email = normalize_email(email)
     user_data = get_user(uid)
     now = datetime.now(timezone.utc)
@@ -218,17 +219,17 @@ def diagnose_email(uid: int, email: str) -> str:
         acc = approved[-1]
         amount = _amount(acc)
         if acc.get("frozen"):
-            return L["frozen"].format(email=email, amount=amount)
+            return L["frozen"].format(email=shown_email, amount=amount)
         if acc.get("leave_confirmed") or not acc.get("approved_with_leave"):
             d = _fmt_dt(acc.get("confirmed_at") or acc.get("approval_time") or acc.get("timestamp"))
-            return L["released"].format(email=email, amount=amount, when=L["when"].format(d=d) if d else "")
+            return L["released"].format(email=shown_email, amount=amount, when=L["when"].format(d=d) if d else "")
         release_at = parse_iso_datetime(acc.get("release_at"))
         if release_at and release_at > now:
             secs = int((release_at - now).total_seconds())
             h, m = secs // 3600, (secs % 3600) // 60
             remaining = L["hours"].format(h=h, m=m) if h else L["mins"].format(m=max(m, 1))
-            return _hold_tok(L["hold"].format(email=email, amount=amount, remaining=remaining))
-        return L["hold_due"].format(email=email, amount=amount)
+            return _hold_tok(L["hold"].format(email=shown_email, amount=amount, remaining=remaining))
+        return L["hold_due"].format(email=shown_email, amount=amount)
 
     # 2) بانتظار مشرف
     pending = [r for r in (user_data.get("pending_requests") or []) if _same(r, email)]
@@ -240,14 +241,14 @@ def diagnose_email(uid: int, email: str) -> str:
             hours = int((now - ts).total_seconds() // 3600)
             if hours >= 1:
                 waited = L["waited"].format(h=hours)
-        return _hold_tok(L["pending"].format(email=email, amount=_amount(req), waited=waited))
+        return _hold_tok(L["pending"].format(email=shown_email, amount=_amount(req), waited=waited))
 
     # 3) مرفوض
     rejected_all = [r for r in (user_data.get("rejected_requests") or []) if _same(r, email)]
     if rejected_all:
         last = rejected_all[-1]
         if last.get("reject_reason") == "imap_failed_24h" or last.get("rejected_at_24h"):
-            return _hold_tok(L["rejected_second"].format(email=email, amount=_amount(last)))
+            return _hold_tok(L["rejected_second"].format(email=shown_email, amount=_amount(last)))
         count = len([r for r in rejected_all if not r.get("imap_auto_rejected")])
         left = MAX_REJECTIONS_PER_EMAIL - count
         attempts = L["attempts_left"].format(n=left) if left > 0 else L["attempts_none"]
@@ -256,33 +257,33 @@ def diagnose_email(uid: int, email: str) -> str:
             # أُعيد إرساله لاحقاً ثم اختفى (غالباً بسبب حظر حذف الطلبات)
             pass
         else:
-            return L["rejected"].format(email=email, reason=reason, attempts=attempts)
+            return L["rejected"].format(email=shown_email, reason=reason, attempts=attempts)
 
     # 4) محظور نهائياً
     try:
         if is_email_blocked(email):
-            return L["blocked"].format(email=email)
+            return L["blocked"].format(email=shown_email)
     except Exception:
         pass
 
     # 5) إيميل جديد لم يكتمل
     for s in (user_data.get("sell_new_sessions") or []):
         if normalize_email(s.get("email", "")) == email:
-            return L["session"].format(email=email)
+            return L["session"].format(email=shown_email)
 
     # 6) حظر نشط حذف الطلبات المعلقة
     ban_until = parse_iso_datetime(user_data.get("ban_until") or "")
     if ban_until and ban_until > now:
-        return L["ban"].format(email=email, until=ban_until.strftime("%Y-%m-%d %H:%M UTC"))
+        return L["ban"].format(email=shown_email, until=ban_until.strftime("%Y-%m-%d %H:%M UTC"))
 
     # 7) مسجل عند عضو آخر (دون كشف أي تفاصيل عنه)
     try:
         if get_active_account_status(email):
-            return L["other_member"].format(email=email)
+            return L["other_member"].format(email=shown_email)
     except Exception:
         logger.exception("ai email diagnose: other-member lookup failed")
 
-    return L["none"].format(email=email)
+    return L["none"].format(email=shown_email)
 
 
 def diagnose_emails(uid: int, emails: List[str]) -> str:

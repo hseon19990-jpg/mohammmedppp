@@ -271,6 +271,9 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if step == "numbc_msg_input":
         from telegram_bot.numbers_broadcast import handle_numbc_msg_input
         await handle_numbc_msg_input(update, context); return
+    if step == "numbcn_input":
+        from telegram_bot.numbers_broadcast import handle_numbc_count_input
+        await handle_numbc_count_input(update, context); return
     if step == "numbcm_list_input":
         from telegram_bot.numbers_broadcast import handle_numbcm_list_input
         await handle_numbcm_list_input(update, context); return
@@ -350,6 +353,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # نسجّل المستخدم والإحالة قبل بوابة القنوات حتى لا يضيع الكود.
     payload = context.args[0] if context.args and context.args[0] else ""
     notice = register_start(update.effective_user.id, payload)
+    await invsup_notify_join(context, update.effective_user.id)   # إشعار المشرف بدخول شخص عبر رابطه
     from telegram_bot.referral_guard import rg_on_start
     await rg_on_start(update, context)
     if not await check_forced_channel(update, context):

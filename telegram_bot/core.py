@@ -122,6 +122,9 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger("bot")
+# مكتبة httpx تطبع كل طلب بما فيه رابط تيليجرام الذي يحتوي توكن البوت؛ نرفع مستواها كي لا يظهر التوكن في السجلات.
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 # ==================== ENCRYPTION ====================
 ENCRYPTION_KEY_FILE = DATA_DIR / ".encryption_key"
@@ -2160,8 +2163,27 @@ def format_totp_secret(secret: str) -> str:
     return " ".join([cleaned[i:i+4] for i in range(0, 32, 4)])
 
 
-def normalize_email(email: Any) -> str:
+GMAIL_DOMAINS = {"gmail.com", "googlemail.com"}
+
+
+def clean_email(email: Any) -> str:
+    """الإيميل كما كتبه العضو (بدون مسافات وبأحرف صغيرة) — للعرض والتخزين فقط."""
     return str(email or "").strip().casefold()
+
+
+def normalize_email(email: Any) -> str:
+    """مفتاح المقارنة الموحّد للإيميل.
+
+    جوجل يتجاهل النقاط في الجزء الذي قبل @ لحسابات Gmail، فكل من
+    abc.def@gmail.com و a.bcdef@gmail.com و abcdef@gmail.com هو نفس الحساب.
+    لذلك نحذف النقاط ونوحّد googlemail.com إلى gmail.com حتى يُعتبر مكرراً.
+    للعرض والتخزين استخدم clean_email.
+    """
+    value = clean_email(email)
+    local, sep, domain = value.rpartition("@")
+    if sep and domain in GMAIL_DOMAINS:
+        return f"{local.replace('.', '')}@gmail.com"
+    return value
 
 
 def clear_rejected_email_records(user_data: dict, email: str):
@@ -2206,7 +2228,10 @@ BLOCKED_EMAILS_DB = DATA_DIR / "blocked_emails.json"
 
 def is_email_blocked(email: Any) -> bool:
     normalized = normalize_email(email)
-    return bool(normalized) and normalized in load_json(BLOCKED_EMAILS_DB)
+    if not normalized:
+        return False
+    # المفاتيح القديمة قد تحتوي نقاطاً، لذا نطبّع كل مفتاح عند المقارنة
+    return any(normalize_email(k) == normalized for k in load_json(BLOCKED_EMAILS_DB))
 
 
 def block_email_permanently(email: Any, user_id: Any = 0, reason: str = "imap_failed_24h") -> None:
@@ -2215,7 +2240,7 @@ def block_email_permanently(email: Any, user_id: Any = 0, reason: str = "imap_fa
     if not normalized:
         return
     blocked = load_json(BLOCKED_EMAILS_DB)
-    if normalized not in blocked:
+    if not any(normalize_email(k) == normalized for k in blocked):
         blocked[normalized] = {"user_id": user_id, "reason": reason,
                                "at": datetime.now(timezone.utc).isoformat()}
         save_json(BLOCKED_EMAILS_DB, blocked)
@@ -2291,7 +2316,8 @@ def move_approved_account_to_rejected(user_data: dict, account: dict, reason: st
 
 
 def account_callback_token(email: Any) -> str:
-    return hashlib.sha256(normalize_email(email).encode("utf-8")).hexdigest()[:12]
+    # clean_email (وليس normalize_email) كي لا تتغير التوكنات الموجودة في أزرار قديمة
+    return hashlib.sha256(clean_email(email).encode("utf-8")).hexdigest()[:12]
 
 
 def find_pending_request(user_data: dict, token: str) -> Optional[Tuple[int, dict]]:

@@ -1,6 +1,7 @@
 """Member-facing menus, account workflows, and leave checks."""
 
 from telegram_bot.core import *
+from telegram_bot.invite_sup import invsup_notify_first_sale
 
 
 # ==================== MAIN MENU ====================
@@ -693,7 +694,8 @@ async def add_account_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
             SESSIONS.pop(uid, None); save_sessions()
             return
         first_line = text.splitlines()[0].strip() if text else ""
-        email = normalize_email(first_line)
+        email = clean_email(first_line)          # للتخزين والعرض (كما كتبه العضو)
+        email_key = normalize_email(email)       # للمقارنة (النقاط في Gmail مهملة)
         if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
             await update.message.reply_text(t(uid, "add_invalid_email"))
             return
@@ -720,7 +722,7 @@ async def add_account_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user_data = get_user(uid)
             rejected_count = sum(
                 1 for r in user_data.get("rejected_requests", [])
-                if normalize_email(r.get("email", "")) == email
+                if normalize_email(r.get("email", "")) == email_key
                 and not r.get("imap_auto_rejected")
             )
             if rejected_count >= 3:
@@ -739,9 +741,9 @@ async def add_account_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user_data = get_user(uid)
             pending = user_data.get("pending_requests", [])
             old_amounts = [float(r.get("amount", 0.0)) for r in pending
-                           if normalize_email(r.get("email", "")) == email]
+                           if normalize_email(r.get("email", "")) == email_key]
             new_pending = [r for r in pending
-                           if normalize_email(r.get("email", "")) != email]
+                           if normalize_email(r.get("email", "")) != email_key]
             if len(new_pending) != len(pending):
                 user_data["pending_requests"] = new_pending
                 user_data["pending_balance"] = clamp_money(
@@ -897,6 +899,7 @@ async def add_account_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
         register_approval_reset(user_data)
         mark_user_sold(user_data)
         save_user(uid, user_data)
+        await invsup_notify_first_sale(context, uid)   # إشعار مشرف الدعوة بأول بيع
         SESSIONS.pop(uid, None)
         save_sessions()
         try:
@@ -1044,6 +1047,7 @@ async def old_email_finish(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"old email request ({steps} steps)", email)
     mark_user_sold(user_data)
     save_user(uid, user_data)
+    await invsup_notify_first_sale(context, uid)   # إشعار مشرف الدعوة بأول بيع
 
     SESSIONS.pop(uid, None)
     save_sessions()
@@ -1301,6 +1305,7 @@ async def sell_new_email_finish_confirm(update: Update, context: ContextTypes.DE
     add_transaction(user_data, "hold", amount, "طلب بيع إيميل جديد (بدون 2FA)", creds["email"])
     mark_user_sold(user_data)
     save_user(uid, user_data)
+    await invsup_notify_first_sale(context, uid)   # إشعار مشرف الدعوة بأول بيع
 
     remove_sell_session(uid, creds["email"])
 
@@ -1415,6 +1420,7 @@ async def handle_sell_new_email_totp(update: Update, context: ContextTypes.DEFAU
     add_transaction(user_data, "hold", amount, "new email request (totp)", creds["email"])
     mark_user_sold(user_data)
     save_user(uid, user_data)
+    await invsup_notify_first_sale(context, uid)   # إشعار مشرف الدعوة بأول بيع
     creds["totp"] = cleaned
     context.user_data["sell_new_email"] = creds
     context.user_data["step"] = "sell_new_email_app_pass"
@@ -1533,6 +1539,7 @@ async def handle_sell_new_email_app_pass(update: Update, context: ContextTypes.D
     register_approval_reset(user_data)
     mark_user_sold(user_data)
     save_user(uid, user_data)
+    await invsup_notify_first_sale(context, uid)   # إشعار مشرف الدعوة بأول بيع
     context.user_data.pop("sell_new_email", None)
     context.user_data.pop("step", None)
 

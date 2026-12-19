@@ -4334,7 +4334,13 @@ def _mailbox_used_for_same_account(mailbox_key: str, target_email: str) -> bool:
 
 def _recovery_used_map() -> dict:
     data = load_config().get("recovery_mailboxes", {})
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        return {}
+    # مفاتيح قديمة قد تحتوي نقاط Gmail؛ نوحّدها حتى تتطابق مع normalize_email
+    out = {}
+    for k, v in data.items():
+        out.setdefault(normalize_email(k), v)
+    return out
 
 
 def mark_recovery_used(mailbox: str, target_email: str) -> None:
