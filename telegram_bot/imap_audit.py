@@ -451,6 +451,10 @@ async def handle_imap_document(update: Update, context: ContextTypes.DEFAULT_TYP
     """MessageHandler(filters.Document.ALL). Silent unless the owner opened the menu."""
     if not update.message or not update.message.document:
         return
+    # فحص إيميل (سجلات البوت): ملف و/أو نص من المالك
+    from telegram_bot.email_lookup import handle_check_email_document
+    if await handle_check_email_document(update, context):
+        return
     if update.effective_user.id != OWNER_ID or context.user_data.get("mode") != IMAP_AUDIT_MODE:
         return
     doc = update.message.document

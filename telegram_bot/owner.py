@@ -896,93 +896,22 @@ async def check_email_by_address(update: Update, context: ContextTypes.DEFAULT_T
     context.user_data["step"] = "check_email_input"
     await query.edit_message_text(
         "🔍 <b>فحص إيميل</b>\n\n"
-        "أرسل عنوان الإيميل الذي تريد فحصه بالكامل:\n"
+        "أرسل <b>إيميلاً أو عدة إيميلات</b> كنص، أو <b>ملف</b> <code>.txt</code>/<code>.csv</code>، "
+        "أو الاثنين معاً (ملف مع نص في الوصف).\n"
         "مثال: <code>user@example.com</code>\n\n"
-        "سيتم عرض جميع السجلات المتعلقة به (منتظر / مقبول / مرفوض) "
-        "مع من أرسله، من قبله، من رفضه، وكل التفاصيل الكاملة.\n\n"
+        "هذا فحص <b>سجلات البوت</b> وليس فحص تشغيل الحساب: يعرض لكل إيميل هل هو "
+        "مقبول / منتظر / مرفوض / محذوف، ومن باعه.\n"
+        "• إيميل واحد: تقرير مفصّل لكل سجل.\n"
+        "• أكثر من إيميل أو ملف: ملخص لكل إيميل + ملف CSV للقوائم الطويلة.\n\n"
         "أو أرسل «إلغاء» للعودة.",
         parse_mode=ParseMode.HTML,
         reply_markup=kb_single("🔙 لوحة المالك", "owner_panel"))
 
 
 async def handle_check_email_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != OWNER_ID:
-        return
-    text = (update.message.text or "").strip()
-    if text.casefold() in {"إلغاء", "الغاء", "cancel"}:
-        context.user_data.pop("step", None)
-        await update.message.reply_text(
-            "❌ تم الإلغاء.",
-            reply_markup=kb_single("🔙 لوحة المالك", "owner_panel"))
-        return
-
-    email = text
-    if "@" not in email or len(email) < 5:
-        await update.message.reply_text("⚠️ أرسل عنوان إيميل صحيحاً.")
-        return
-
-    matches = _search_email_in_all_records(email)
-    context.user_data.pop("step", None)
-
-    if not matches:
-        await update.message.reply_text(
-            f"📭 <b>لا توجد نتائج</b>\n\n"
-            f"📧 <code>{tg_html_escape(email)}</code>\n\n"
-            f"لم يتم العثور على هذا الإيميل في أي سجل (منتظر/مقبول/مرفوض).",
-            parse_mode=ParseMode.HTML,
-            reply_markup=kb_vertical([
-                ("🔍 فحص إيميل آخر", "check_email_by_address"),
-                ("🔙 لوحة المالك", "owner_panel"),
-            ]))
-        return
-
-    await update.message.reply_text(
-        f"🔍 <b>تقرير فحص الإيميل</b>\n\n"
-        f"📧 <code>{tg_html_escape(email)}</code>\n"
-        f"📊 عدد السجلات المطابقة: <b>{len(matches)}</b>\n\n"
-        f"سيتم إرسال كل سجل بتفاصيله الكاملة…",
-        parse_mode=ParseMode.HTML)
-
-    for i, match in enumerate(matches, 1):
-        report = _build_email_record_report(match, i, len(matches))
-        if len(report) > 4000:
-            report = report[:3900] + "\n\n<i>… (تم اقتصاص التقرير)</i>"
-        try:
-            await update.message.reply_text(report, parse_mode=ParseMode.HTML)
-        except Exception:
-            logger.exception("Failed to send email record report")
-            plain = re.sub(r"<[^>]+>", "", report)
-            await update.message.reply_text(plain[:4000])
-
-    unique_users = sorted({m["user_id"] for m in matches})
-    footer_lines = ["<b>📌 ملخص سريع</b>"]
-    footer_lines.append(f"• عدد السجلات: <b>{len(matches)}</b>")
-    footer_lines.append(f"• عدد البائعين المختلفين: <b>{len(unique_users)}</b>")
-    approved_ct = sum(1 for m in matches if m["record_type"] == "approved")
-    pending_ct = sum(1 for m in matches if m["record_type"] == "pending")
-    rejected_ct = sum(1 for m in matches if m["record_type"] == "rejected")
-    footer_lines.append(f"• ✅ مقبولة: {approved_ct}")
-    footer_lines.append(f"• ⏳ منتظرة: {pending_ct}")
-    footer_lines.append(f"• ❌ مرفوضة: {rejected_ct}")
-    if len(unique_users) == 1:
-        uid = unique_users[0]
-        u = get_user(uid)
-        stats = member_balance_stats(u)
-        footer_lines.append("")
-        footer_lines.append(f"<b>💰 رصيد البائع (<code>{uid}</code>):</b>")
-        footer_lines.append(f"  • الحالي: <code>${stats['current']:.2f}</code>")
-        footer_lines.append(f"  • قيد الانتظار: <code>${stats['pending']:.2f}</code>")
-        footer_lines.append(f"  • معلّق: <code>${stats['hold']:.2f}</code>")
-        footer_lines.append(f"  • المستهلك: <code>${stats['spent']:.2f}</code>")
-        footer_lines.append(f"  • الكلي: <code>${stats['total']:.2f}</code>")
-
-    await update.message.reply_text(
-        "\n".join(footer_lines),
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb_vertical([
-            ("🔍 فحص إيميل آخر", "check_email_by_address"),
-            ("🔙 لوحة المالك", "owner_panel"),
-        ]))
+    """نص (إيميل أو عدة إيميلات). الملفات تُعالج من handle_check_email_document."""
+    from telegram_bot.email_lookup import process_email_check
+    await process_email_check(update, context)
 
 
 # ==================== SEARCH ORDERS ====================
@@ -1103,6 +1032,7 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("🕵️ خسائر الإيميلات المكررة", "dup_loss_report"),
         ("🧾 تتبع رصيد عضو", "balance_trace"),
         ("🔍 فحص إيميل", "check_email_by_address"),
+        ("🗑 الإيميلات المحذوفة", "deleted_emails"),
         ("🔐 فحص IMAP", "imap_check_menu"),
         ("🔗 نظام الإحالة", "referral_settings"),
         ("🚀 خدمات الرشق", "smm_adm"),

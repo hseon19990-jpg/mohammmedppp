@@ -473,6 +473,8 @@ async def delete_pending_account(update: Update, context: ContextTypes.DEFAULT_T
     user_data["pending_balance"] = clamp_money(
         float(user_data.get("pending_balance", 0.0)) - float(request.get("amount", 0.0)))
     save_user(target_uid, user_data)
+    from telegram_bot.email_lookup import log_deleted_email
+    log_deleted_email(target_uid, request, source="member_delete", actor_id=uid)
     await query.edit_message_text(
         t(uid, "edit_deleted", email=tg_html_escape(request.get('email', ''))),
         parse_mode=ParseMode.HTML,

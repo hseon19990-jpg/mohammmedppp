@@ -12,6 +12,7 @@ from telegram_bot.invite_sup import *
 from telegram_bot.member_audit import *
 from telegram_bot.dup_email_report import *
 from telegram_bot.imap_audit import *
+from telegram_bot.email_lookup import *
 from telegram_bot.ai_help import *
 from telegram_bot.locales import TRANSLATIONS
 
@@ -701,6 +702,10 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await check_member(update, context)
     elif data == "check_email_by_address":
         await check_email_by_address(update, context)
+    elif data == "deleted_emails" or data.startswith("deleted_emails:"):
+        await deleted_emails_menu(update, context)
+    elif data == "deleted_emails_csv":
+        await deleted_emails_csv(update, context)
     elif data == "search_orders_menu":
         await search_orders_menu(update, context)
     elif data == "set_tier_prices":
@@ -1095,6 +1100,7 @@ async def owner_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                ("🕵️ خسائر الإيميلات المكررة", "dup_loss_report"),
                ("🧾 تتبع رصيد عضو", "balance_trace"),
                ("🔍 فحص إيميل", "check_email_by_address"),
+               ("🗑 الإيميلات المحذوفة", "deleted_emails"),
                ("🔐 فحص IMAP", "imap_check_menu"),
                ("🔗 نظام الإحالة", "referral_settings"),
                ("🛡 حماية الإحالات والنجوم", "rg_panel"),
