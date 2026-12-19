@@ -268,6 +268,12 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if step == "rg_inspect_input":
         from telegram_bot.referral_guard import handle_rg_inspect_input
         await handle_rg_inspect_input(update, context); return
+    if step == "numbc_msg_input":
+        from telegram_bot.numbers_broadcast import handle_numbc_msg_input
+        await handle_numbc_msg_input(update, context); return
+    if step == "numbcm_list_input":
+        from telegram_bot.numbers_broadcast import handle_numbcm_list_input
+        await handle_numbcm_list_input(update, context); return
     if step == "rg_logchat_input":
         from telegram_bot.referral_guard import handle_rg_logchat_input
         await handle_rg_logchat_input(update, context); return
@@ -958,6 +964,16 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await numbers_browse(update, context)
     elif data == "numexport:strat":
         await numbers_export_strat(update, context)
+    elif data.startswith("numbc:"):
+        from telegram_bot.numbers_broadcast import numbc_start
+        await numbc_start(update, context)
+    elif data == "numbcm_start":
+        from telegram_bot.numbers_broadcast import numbcm_prompt
+        await numbcm_prompt(update, context)
+    elif data.startswith(("numbt:", "numbp:", "numbsel:", "numbnext", "numbsend", "numbedit",
+                          "numbcancel", "numbskip")):
+        from telegram_bot.numbers_broadcast import numbc_router
+        await numbc_router(update, context)
     elif data.startswith(("numo:", "numf:", "numc:", "numn:", "numget:", "numkick:", "numbulkkick:", "numownerbulk:", "numexport:")):
         await numbers_router(update, context)
     elif data == "referral_stats":

@@ -390,6 +390,8 @@ async def numbers_browse(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buttons.append((f"🚪 طرد وإعادة تعيين 2FA لكل المجهولة ({bulk_n})", "numbulkkick:confirm"))
     if exportable_n:
         buttons.append((f"📤 تصدير الكل لبوت ستارت ({exportable_n})", "numexport:strat"))
+    if records:
+        buttons.append(("📨 رسالة من عدة أرقام", "numbcm_start"))
     buttons.append(("🔙 إعدادات المالك", "owner_panel"))
     text = (f"📱 *الأرقام*\n\nإجمالي الأرقام المسحوبة: *{len(records):,}*\n\n"
             "اختر الفئة:" if records else
@@ -491,7 +493,7 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         twofa = (rec.get("twofa") or "").strip()
         owner_note = "👑 رقم مالك" if rec.get("owner") else "👥 رقم عضو"
-        buttons = [("📩 جلب كود تحقق", f"numget:{rid}")]
+        buttons = [("📩 جلب كود تحقق", f"numget:{rid}"), ("📨 رسالة لمحادثاته", f"numbc:{rid}")]
         reset_note = ""
         if not twofa:
             pending_iso = rec.get("twofa_reset_date")
