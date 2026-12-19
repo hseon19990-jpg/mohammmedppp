@@ -2028,18 +2028,18 @@ def _button_style(text: str) -> str:
     return "primary"
 
 
-_orig_button_init = InlineKeyboardButton.__init__
+_orig_button_to_dict = InlineKeyboardButton.to_dict
 
 
-def _styled_button_init(self, *args, **kwargs):
-    text = args[0] if args else kwargs.get("text", "")
-    api_kwargs = dict(kwargs.get("api_kwargs") or {})
-    api_kwargs.setdefault("style", _button_style(text))
-    kwargs["api_kwargs"] = api_kwargs
-    _orig_button_init(self, *args, **kwargs)
+def _styled_button_to_dict(self, recursive: bool = True):
+    """نضيف اللون عند الإرسال فقط (to_dict) ولا نلمس بناء الزر، حتى لا تتأثر قراءة تحديثات تيليجرام."""
+    data = _orig_button_to_dict(self, recursive=recursive)
+    data.setdefault("style", _button_style(self.text))
+    return data
 
 
-InlineKeyboardButton.__init__ = _styled_button_init
+if os.environ.get("BUTTON_COLORS", "1").strip() != "0":     # BUTTON_COLORS=0 يعطّل الألوان فوراً
+    InlineKeyboardButton.to_dict = _styled_button_to_dict
 
 
 def kb_column(buttons: List[Union[tuple, list, InlineKeyboardButton]]) -> InlineKeyboardMarkup:
