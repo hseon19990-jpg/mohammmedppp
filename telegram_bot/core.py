@@ -690,7 +690,7 @@ async def check_email_via_rotation_api(email: str, context=None) -> Optional[boo
 
 
 # ==================== STRICT EMAIL EXISTENCE VERIFICATION ====================
-async def verify_gmail_account_exists_strict(email: str, context=None) -> Tuple[str, Optional[bool]]:
+async def _verify_gmail_account_exists_once(email: str, context=None) -> Tuple[str, Optional[bool]]:
     # AbstractAPI يعتمد على فحص SMTP عند Gmail وهو غير مستقر مع الحسابات الجديدة:
     # قد يرد "undeliverable" لإيميل موجود فعلاً. لذلك لا نعتبر رده "غير موجود"
     # حكماً نهائياً: نعيد المحاولة، ثم نطلب تأكيداً من المصدر الثاني (Google).
@@ -740,6 +740,83 @@ async def verify_gmail_account_exists_strict(email: str, context=None) -> Tuple[
         email, last_result,
     )
     return "unknown", None
+
+
+EXISTENCE_RECHECK_DELAY_SECONDS = 12
+# أول نتيجة «غير موجود» لإيميل ما لا تُحتسب إنذاراً، ولا أي نتيجة سلبية خلال هذه المهلة منها.
+# هذا يغطي تأخر ظهور الحسابات الجديدة، ويمنع احتساب إنذارات عند ضغط العضو «أعد الفحص» عدة مرات متتالية.
+EXISTENCE_NEGATIVE_GRACE_SECONDS = 120
+_EXISTENCE_NEGATIVE_WINDOW_SECONDS = 1800
+_EXISTENCE_FIRST_NEGATIVE: Dict[str, float] = {}
+
+
+async def verify_gmail_account_exists_strict(email: str, context=None) -> Tuple[str, Optional[bool]]:
+    """يمنع الرفض الخاطئ للإيميلات الجديدة.
+
+    الحكم «غير موجود» (available) يعاقب العضو بإنذار، وقد يكون خاطئاً لإيميل أُنشئ قبل لحظات
+    (جوجل/AbstractAPI يتأخران في رؤيته). لذلك لا نصدره إلا بعد:
+      1) فحص النسخة بلا نقاط (جوجل يعتبرها نفس الحساب) عند مصدر جوجل،
+      2) إعادة فحص كاملة بعد مهلة قصيرة من مصدرين: جوجل ثم API.
+    أي مصدر يقول «موجود» في أي خطوة يحسم الحكم بأنه موجود. وإن تعذّر مصدر الإعادة نرجع unknown (بلا إنذار).
+    """
+    status, exists = await _verify_gmail_account_exists_once(email, context=context)
+    if status == "exists":
+        _EXISTENCE_FIRST_NEGATIVE.pop(normalize_email(email), None)
+    if status != "available":
+        return status, exists
+
+    local, sep, domain = clean_email(email).rpartition("@")
+    if sep and domain in GMAIL_DOMAINS and "." in local:
+        variant = f"{local.replace('.', '')}@{domain}"
+        try:
+            if await check_email_availability(variant, use_cache=False) is False:
+                logger.info("Existence: %s taken via dotless variant %s", email, variant)
+                return "exists", True
+        except Exception:
+            logger.exception("dotless variant check failed")
+
+    await asyncio.sleep(EXISTENCE_RECHECK_DELAY_SECONDS)
+    try:
+        google_again = await check_email_availability(email, use_cache=False)
+    except Exception:
+        logger.exception("existence recheck (google) failed")
+        google_again = None
+    if google_again is False:
+        logger.info("Existence: %s found by delayed Google recheck (new account lag)", email)
+        _EXISTENCE_FIRST_NEGATIVE.pop(normalize_email(email), None)
+        return "exists", True
+    try:
+        api_again = await check_email_via_rotation_api(email, context=context)
+    except Exception:
+        logger.exception("existence recheck (api) failed")
+        api_again = None
+    if api_again is True:
+        logger.info("Existence: %s found by delayed API recheck (new account lag)", email)
+        _EXISTENCE_FIRST_NEGATIVE.pop(normalize_email(email), None)
+        return "exists", True
+    key = normalize_email(email)
+    if google_again is None or api_again is None:
+        # لا نحكم «غير موجود» (ولا نحتسب إنذاراً) إلا إذا أكّد المصدران معاً عدم وجوده
+        logger.warning("Existence recheck inconclusive for %s (google=%s api=%s); unknown, no strike",
+                       email, google_again, api_again)
+        return "unknown", None
+    now = time.time()
+    first = _EXISTENCE_FIRST_NEGATIVE.get(key)
+    if first is None or now - first > _EXISTENCE_NEGATIVE_WINDOW_SECONDS:
+        _EXISTENCE_FIRST_NEGATIVE[key] = now
+        if len(_EXISTENCE_FIRST_NEGATIVE) > 5000:
+            for old_key in [k for k, v in _EXISTENCE_FIRST_NEGATIVE.items()
+                            if now - v > _EXISTENCE_NEGATIVE_WINDOW_SECONDS]:
+                _EXISTENCE_FIRST_NEGATIVE.pop(old_key, None)
+        logger.info("Existence: first negative for %s (google=%s api=%s); grace, no strike",
+                    email, google_again, api_again)
+        return "unknown", None
+    if now - first < EXISTENCE_NEGATIVE_GRACE_SECONDS:
+        logger.info("Existence: negative for %s inside grace window; no strike", email)
+        return "unknown", None
+    logger.info("Existence: %s confirmed missing (google=%s api=%s, first negative %.0fs ago)",
+                email, google_again, api_again, now - first)
+    return "available", False
 
 
 # ==================== WITHDRAW LIMITS ====================

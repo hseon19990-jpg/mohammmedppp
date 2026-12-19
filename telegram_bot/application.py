@@ -10,6 +10,7 @@ from telegram_bot.admin_levels import *
 from telegram_bot.numbers_import import *
 from telegram_bot.invite_sup import *
 from telegram_bot.member_audit import *
+from telegram_bot.dup_email_report import *
 from telegram_bot.imap_audit import *
 from telegram_bot.ai_help import *
 from telegram_bot.locales import TRANSLATIONS
@@ -598,6 +599,8 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await sales_during_contest_view(update, context)
     elif data == "member_audit_start":
         await member_audit_start(update, context)
+    elif data == "dup_loss_report":
+        await dup_loss_report(update, context)
     elif data.startswith("member_audit_run:"):
         await member_audit_rerun(update, context)
     elif data == "invsup_panel" or data.startswith("invsup_"):
@@ -1089,6 +1092,7 @@ async def owner_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                ("📈 إحصائيات المستخدمين", "owner_stats"),
                ("🔎 فحص عضو", "check_member"),
                ("🧪 فحص آدمية الأعضاء", "member_audit_start"),
+               ("🕵️ خسائر الإيميلات المكررة", "dup_loss_report"),
                ("🧾 تتبع رصيد عضو", "balance_trace"),
                ("🔍 فحص إيميل", "check_email_by_address"),
                ("🔐 فحص IMAP", "imap_check_menu"),
