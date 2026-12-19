@@ -1119,7 +1119,6 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buttons = []
         if master_on:
             buttons.append(("🎖️ ماستر وأرصدة", "master_balances_menu"))
-        buttons.append(("🚀 رشق لكل شيء", "smm_all_menu"))
         if crypto_on:
             buttons.append(("💎 سحب عملات رقمية", "crypto_withdraw_menu"))
         buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
@@ -1132,7 +1131,6 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buttons.append(("🎖️ ماستر وأرصدة", "master_balances_menu"))
     if lion_visible:
         buttons.append(("🌍 حسابات لكل الدول", "tg_lion_catalog"))
-    buttons.append(("🚀 رشق لكل شيء", "smm_all_menu"))
     if crypto_on:
         buttons.append(("💎 سحب عملات رقمية", "crypto_withdraw_menu"))
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
@@ -1747,10 +1745,9 @@ async def referral_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = (f"🔗 *رابط الإحالة*\n\n"
            f"📊 *إحصائياتك:*\n💰 المكافآت: ${float(user_data.get('referral_earnings', 0.0)):.2f}\n"
            f"👥 عدد الإحالات: {user_data.get('total_referrals', 0)}\n\n"
-           f"شارك رابط إحالتك. يحصل العضو الجديد على: Start ← الانضمام للقنوات ← Start ← "
-           f"تحقق الإيموجي ← Start ← تحقق الأرقام ← Start أخيرة، وعندها تحصل على *${bonus:.2f}* "
-           f"عن كل شخص:\n`{link}`")
-    buttons = [("📋 نسخ رابط الإحالة", f"copy_referral:{referral_code}")]
+           f"`{link}`")
+    buttons = [("📋 نسخ رابط الإحالة", f"copy_referral:{referral_code}"),
+               ("🏆 مصنفين الإحالة (24 ساعة)", "rg_mtop")]
     if get_ref_contest().get("active"):
         buttons.append(("🏆 مسابقة الإحالات", "rc_view"))
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
@@ -3687,7 +3684,7 @@ async def smm_all_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
     data = await _get_smm_services()
-    back = ("🔙 قسم السحب", "withdraw_store")
+    back = ("🔙 القائمة الرئيسية", "main_menu")
     if data is None:
         await _smm_all_show(update, context,
                             "⚠️ تعذر تحميل خدمات الرشق حالياً. حاول مرة أخرى بعد قليل.",
@@ -3700,7 +3697,7 @@ async def smm_all_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     buttons = [(str(p.get("label") or p.get("key")), f"smm_all_p:{p.get('key')}")
                for p in platforms]
     buttons.append(back)
-    await _smm_all_show(update, context, "🚀 *رشق لكل شيء*\nاختر المنصة:", buttons)
+    await _smm_all_show(update, context, "🚀 *رشق التطبيقات*\nاختر المنصة:", buttons)
 
 
 async def smm_all_platform(update: Update, context: ContextTypes.DEFAULT_TYPE):

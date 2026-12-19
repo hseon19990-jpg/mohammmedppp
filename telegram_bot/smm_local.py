@@ -230,6 +230,39 @@ def delete_custom_panel(panel: int) -> bool:
 
 
 # ==================== الكتالوج الذي يراه الأعضاء ====================
+_PANEL_FAIL_AT: Dict[int, float] = {}
+
+
+def _site_rate(s: dict, fresh: bool = False) -> Optional[float]:
+    """سعر الخدمة الحالي عند موقع الرشق (دولار لكل 1000)، أو None إن تعذر الجلب.
+
+    fresh=True: يتجاهل التخزين المؤقت ويجلب السعر من الموقع الآن (عند كل محاولة رشق).
+    """
+    try:
+        panel = int(s.get("panel") or 1)
+        if fresh:
+            _PANEL_SERVICES_CACHE.pop(panel, None)
+            _PANEL_FAIL_AT.pop(panel, None)
+        if time.time() - _PANEL_FAIL_AT.get(panel, 0) < 300:     # لا نكرر محاولة موقع معطّل
+            return None
+        info = panel_service_info(panel, int(s["api_id"]))
+        if info is None:
+            _PANEL_FAIL_AT[panel] = time.time()
+            return None
+        rate = float(info.get("rate") or 0)
+        return rate if rate > 0 else None
+    except Exception:
+        return None
+
+
+def effective_ppp(s: dict, fresh: bool = False) -> float:
+    """سعر البيع = سعر موقع الرشق الحالي + 10%. إن تعذر جلب سعر الموقع يُستعمل السعر المخزّن."""
+    rate = _site_rate(s, fresh)
+    if rate:
+        return round(rate * 1.10 * 100000, 4)
+    return float(s.get("ppp") or 0)
+
+
 def get_catalog() -> dict:
     """يعيد نفس شكل بيانات «رشق لكل شيء»: المنصات ← الأقسام ← الخدمات المفعّلة."""
     services = [s for s in _db()["services"].values() if s.get("active", True)]
@@ -239,7 +272,7 @@ def get_catalog() -> dict:
         by_plat.setdefault(s.get("platform") or "tg", {}).setdefault(s.get("category") or "other", []).append({
             "id": int(s["id"]), "name": s.get("name") or "", "desc": s.get("desc") or "",
             "min": int(s.get("min") or 0), "max": int(s.get("max") or 0),
-            "usd_per_1000": _usd_per_1000(s.get("ppp")),
+            "usd_per_1000": _usd_per_1000(effective_ppp(s)),
         })
     plat_order = [k for k, _ in PLATFORMS] + [p for p in by_plat if p not in PLATFORM_LABELS]
     cat_order_all = [k for k, _ in CATEGORIES]
@@ -255,14 +288,22 @@ def get_catalog() -> dict:
     return {"platforms": platforms}
 
 
-def quote(service_id: int, quantity: int) -> dict:
+def service_price(service_id: int) -> Optional[float]:
+    """سعر البيع الحالي (دولار لكل 1000) بعد جلبه الآن من الموقع + 10%."""
+    s = _db()["services"].get(str(int(service_id)))
+    if not s:
+        return None
+    return _usd_per_1000(effective_ppp(s, fresh=True))
+
+
+def quote(service_id: int, quantity: int, fresh: bool = False) -> dict:
     s = _db()["services"].get(str(int(service_id)))
     if not s or not s.get("active", True):
         return {"ok": False, "error": "not_found"}
     mn, mx = int(s.get("min") or 0), int(s.get("max") or 0)
     if not (mn <= int(quantity) <= mx):
         return {"ok": False, "error": "min_max", "min": mn, "max": mx}
-    stars = cost_stars(quantity, s.get("ppp"))
+    stars = cost_stars(quantity, effective_ppp(s, fresh))
     if stars <= 0:
         return {"ok": False, "error": "no_price"}
     return {"ok": True, "stars": stars, "min": mn, "max": mx, "name": s.get("name") or ""}

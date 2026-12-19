@@ -41,6 +41,7 @@ async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         (t(uid, "btn_top_sellers"), "top_sellers"),
         (t(uid, "btn_tutorials"), "tutorials"),
         (t(uid, "btn_store"), "withdraw_store"),
+        ("🚀 رشق التطبيقات", "smm_all_menu"),
         (t(uid, "btn_referral"), "referral_menu"),
         (t(uid, "btn_language"), "language_menu"),
     ]

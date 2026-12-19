@@ -924,6 +924,36 @@ async def rg_top24(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 # ==================== جروب وصول الإحالات + وصف البوت ====================
+def _mask_id(uid: int) -> str:
+    """يخفي الرقمين الأوسطين من الآيدي: 54665464°°73984"""
+    t = str(uid)
+    if len(t) < 5:
+        return t
+    mid = len(t) // 2
+    return t[:mid - 1] + "°°" + t[mid + 1:]
+
+
+async def rg_member_top24(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """مصنفين الإحالة لآخر 24 ساعة (للأعضاء): آيدي مخفي الوسط + عدد الإحالات."""
+    now = time.time()
+    rows_data = []
+    for rid, evs in _state()["events"].items():
+        if int(rid) == OWNER_ID:
+            continue
+        done = sum(1 for e in evs if e.get("done") and now - float(e["done"]) <= 86400)
+        if done:
+            rows_data.append((done, int(rid)))
+    rows_data.sort(key=lambda x: -x[0])
+    lines = ["🏆 <b>مصنفين الإحالة — آخر 24 ساعة</b>", ""]
+    if not rows_data:
+        lines.append("لا توجد إحالات خلال آخر 24 ساعة.")
+    medals = ["🥇", "🥈", "🥉"]
+    for i, (done, rid) in enumerate(rows_data[:10]):
+        medal = medals[i] if i < 3 else f"{i + 1}."
+        lines.append(f"{medal} <code>{_mask_id(rid)}</code> — <b>{done}</b>")
+    await _reply(update, context, "\n".join(lines), _kb([[("🔙 رابط الإحالة", "referral_menu")]]))
+
+
 async def rg_logchat_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["step"] = RG_LOGCHAT_STEP
     current = get_ref_log_chat()
@@ -1274,6 +1304,9 @@ async def rg_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     if data.startswith(("rg_e:", "rg_d:")):
         await rg_answer(update, context)
+        return
+    if data == "rg_mtop":
+        await rg_member_top24(update, context)
         return
     if update.effective_user.id != OWNER_ID:
         await _ans(query, "🚫 مالك فقط.", True)

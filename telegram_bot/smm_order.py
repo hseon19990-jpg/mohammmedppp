@@ -11,7 +11,7 @@ from telegram_bot.core import *
 from telegram_bot.tasks import (
     _show, _alert, _apply_credit, _balance_text, TASK_STAR_CENTS,
 )
-from telegram_bot.smm_local import quote as smm_quote, place_order as smm_place_order
+from telegram_bot.smm_local import quote as smm_quote, place_order as smm_place_order, service_price as smm_service_price
 
 
 def _price_text(stars: int) -> str:
@@ -47,12 +47,14 @@ async def smm_buy_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "back": back,
     }
     desc = str(found.get("desc") or "").strip()
+    live = await asyncio.to_thread(smm_service_price, svc_id)       # سعر الموقع الآن + 10%
+    price_now = float(live if live else (found.get("usd_per_1000") or 0))
     await _show(
         update, context,
         f"🔹 <b>{html.escape(str(found.get('name')))}</b>\n\n"
         + (f"📝 {html.escape(desc)}\n\n" if desc else "")
         + f"📉 الحد الأدنى: {found.get('min')}\n📈 الحد الأعلى: {found.get('max')}\n"
-        f"💰 السعر: ${float(found.get('usd_per_1000') or 0):g} لكل 1000\n\n"
+        f"💰 السعر: ${price_now:g} لكل 1000\n\n"
         "✏️ أرسل الكمية المطلوبة:",
         [("🔙 رجوع", back)])
 
@@ -71,7 +73,7 @@ async def smm_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await reply(f"⚠️ أرسل رقماً من {flow['min']} إلى {flow['max']}.")
             return True
         qty = int(text)
-        quote = smm_quote(flow["svc"], qty)
+        quote = await asyncio.to_thread(smm_quote, flow["svc"], qty, True)   # سعر الموقع الآن
         if not quote.get("ok"):
             await reply("⚠️ تعذر حساب السعر لهذه الكمية. جرّب كمية أخرى.")
             return True
@@ -127,7 +129,7 @@ async def smm_buy_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     result = await asyncio.to_thread(
         smm_place_order, ref, uid, flow["svc"], flow["qty"], flow["link"], flow["stars"])
 
-    back = [("🚀 رشق لكل شيء", "smm_all_menu"), ("🔙 القائمة الرئيسية", "main_menu")]
+    back = [("🚀 رشق التطبيقات", "smm_all_menu"), ("🔙 القائمة الرئيسية", "main_menu")]
     if result and result.get("ok"):
         await _show(update, context,
                     "✅ <b>تم تنفيذ طلبك</b>\n\n"
