@@ -955,7 +955,7 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await numbers_browse(update, context)
     elif data == "numexport:strat":
         await numbers_export_strat(update, context)
-    elif data.startswith(("numo:", "numf:", "numc:", "numn:", "numget:", "numkick:", "numbulkkick:", "numownerbulk:")):
+    elif data.startswith(("numo:", "numf:", "numc:", "numn:", "numget:", "numkick:", "numbulkkick:", "numownerbulk:", "numexport:")):
         await numbers_router(update, context)
     elif data == "referral_stats":
         await referral_stats(update, context)

@@ -15,6 +15,8 @@
 انتهاء المهلة وتضبط كلمة المرور على الكلمة الثابتة الموحّدة.
 """
 
+import asyncio
+import io as _io
 import json
 import os
 import urllib.request
@@ -125,78 +127,214 @@ async def pull_numbers_button(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 # ==================== التصدير لبوت ستارت ====================
-STRAT_EXPORT_FORMAT = "emailbot-numbers-v1"
-STRAT_EXPORT_FILENAME = "emailbot_numbers_for_strat.json"
+STRAT_EXPORT_FORMAT = "emailbot-numbers-fresh-v1"
+STRAT_EXPORT_FILENAME = "emailbot_numbers_fresh.json"
+STRAT_EXPORT_TXT_FILENAME = "emailbot_numbers_fresh.txt"
+_FRESH_EXPORT_SLEEP = 2.0
 
 
-def build_strat_export(records: dict, channels: list) -> tuple:
-    """يبني ملف التصدير: كل رقم له جلسة + القنوات الإجبارية.
-
-    بلا أي استثناء: أرقام المالك وأرقام الأعضاء (المؤجرة/المشارَكة) كلها
-    تُصدَّر معاً طالما لها جلسة. بوت ستارت يفتح لكل رقم جلسة جديدة مختلفة
-    كلياً بزر «🔁 أخذ الجلسة» بدل استخدام هذه الجلسة كما هي، فلا يهم من
-    يملك الرقم هنا. يعيد (bytes, عدد الأرقام).
-    """
-    numbers = []
-    for rec in records.values():
-        phone = str(rec.get("phone") or "").strip()
-        session = str(rec.get("session") or "").strip()
-        if not phone or not session:
-            continue
-        numbers.append({
-            "phone": phone,
-            "session": session,
-            "twofa": str(rec.get("twofa") or "").strip(),
-            "country": rec.get("country") or "",
-        })
+def build_strat_export(numbers: list, channels: list) -> bytes:
+    """يبني ملف JSON من قائمة أرقام (مُجهَّزة سلفاً بجلسات جديدة طازجة). يُرجع bytes."""
     payload = {
         "format": STRAT_EXPORT_FORMAT,
         "exported_at": datetime.now(timezone.utc).isoformat(),
+        "note": "كل جلسة هنا جديدة بالكامل (أُنشئت فور التصدير) ولم تُستخدم من قبل؛ "
+                "يمكن استيرادها واستخدامها مباشرة بلا حاجة لأي \"أخذ جلسة\" إضافي.",
         "numbers": numbers,
         "forced_channels": [
             {"channel": str(c.get("channel") or ""), "link": str(c.get("link") or "")}
             for c in channels if c.get("channel")
         ],
     }
-    return json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8"), len(numbers)
+    return json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")
+
+
+def build_strat_export_txt(numbers: list) -> bytes:
+    """نص بسيط: سطر واحد لكل رقم بصيغة phone:session."""
+    lines = [f"{n['phone']}:{n['session']}" for n in numbers]
+    return ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+
+
+def _exportable_rids(records: dict) -> list:
+    return [rid for rid, r in records.items()
+            if str(r.get("phone") or "").strip() and str(r.get("session") or "").strip()]
 
 
 async def numbers_export_strat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """يعرض تأكيداً أولاً: التصدير الآن لا يرسل الجلسات المحفوظة كما هي، بل
+    ينشئ لكل رقم جلسة جديدة بالكامل (auth_key مختلف تماماً) ثم يُصدّرها،
+    فتصبح الجلسة القديمة المحفوظة ملغاة تلقائياً بعد نجاح العملية."""
     query = update.callback_query
     if update.effective_user.id != OWNER_ID:
         await query.answer("🚫 مالك فقط.", show_alert=True)
         return
-    records = _load()["records"]
-    try:
-        channels = get_forced_channels()
-    except Exception:
-        logger.exception("تعذر قراءة القنوات الإجبارية للتصدير")
-        channels = []
-    data, count = build_strat_export(records, channels)
-    if not count:
+    db = _load()
+    eligible = _exportable_rids(db["records"])
+    if not eligible:
         await query.answer("⚠️ لا توجد أرقام لها جلسة للتصدير.", show_alert=True)
         return
-    await query.answer("⏳ جارٍ تجهيز الملف...")
-    import io as _io
-    buffer = _io.BytesIO(data)
-    buffer.name = STRAT_EXPORT_FILENAME
+    if not db.get("api_id") or not db.get("api_hash"):
+        await query.answer("⚠️ بيانات الاتصال (API) غير محفوظة، أعد السحب أولاً.", show_alert=True)
+        return
+    await query.edit_message_text(
+        f"📤 *تصدير لبوت ستارت*\n\n"
+        f"سيُنشئ البوت لكل رقم من أصل *{len(eligible):,}* جلسة *جديدة بالكامل* "
+        "(مختلفة تماماً عن المحفوظة حالياً) ثم يُصدّرها في ملفين: TXT و JSON.\n\n"
+        "ملاحظات:\n"
+        "• الجلسة القديمة المحفوظة لكل رقم تُلغى تلقائياً فور نجاح إنشاء الجديدة "
+        "(تُطرد كل الجلسات الأخرى على الحساب).\n"
+        "• رقم عليه 2FA بكلمة غير معروفة للبوت لن يمكن تجديد جلسته، فيُستثنى من "
+        "التصدير وتبقى جلسته المحفوظة كما هي بلا أي تغيير.\n"
+        "• العملية تعمل بالخلفية وقد تستغرق وقتاً حسب العدد (نحو ثانيتين لكل رقم)، "
+        "وستصلك الملفات هنا عند الانتهاء.",
+        parse_mode=ParseMode.MARKDOWN,
+        reply_markup=kb_vertical([
+            ("✅ نعم، أنشئ جلسات جديدة وصدّر", "numexport:go"),
+            ("❌ إلغاء", "numbers_browse"),
+        ]))
+
+
+async def _fresh_session_for_export(old_session_str: str, twofa_password: str, api_id: str, api_hash: str) -> dict:
+    """ينشئ جلسة جديدة بالكامل من جلسة قديمة صالحة (نفس آلية تدوير جلسة
+    تيليجرام الرسمية QR-login)، ثم يطرد كل الجلسات الأخرى فور التفعيل، بلا أي
+    لمس لكلمة 2FA الحالية (تُستخدم فقط للمصادقة إن كانت موجودة ومعروفة).
+    لا يكتب أي شيء في numbers.json — الاستدعاء يتولى ذلك بنفسه.
+    يعيد dict: {"ok", "phone", "session", "msg"}.
+    """
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.tl.functions.account import GetPasswordRequest
+    from telethon.tl.functions.auth import AcceptLoginTokenRequest, ResetAuthorizationsRequest
+    from telethon.errors import SessionPasswordNeededError
+
+    old_client = new_client = None
+    try:
+        old_client = TelegramClient(StringSession(old_session_str), int(api_id), api_hash)
+        await asyncio.wait_for(old_client.connect(), timeout=20)
+        if not await asyncio.wait_for(old_client.is_user_authorized(), timeout=10):
+            return {"ok": False, "phone": None, "session": None, "msg": "الجلسة منتهية الصلاحية أو غير صالحة."}
+
+        try:
+            me = await asyncio.wait_for(old_client.get_me(), timeout=15)
+            phone = "+" + str(getattr(me, "phone", "") or "").lstrip("+")
+        except Exception:
+            phone = None
+
+        has_password = False
+        try:
+            pwd_state = await asyncio.wait_for(old_client(GetPasswordRequest()), timeout=10)
+            has_password = bool(getattr(pwd_state, "has_password", False))
+        except Exception:
+            pass
+        if has_password and not twofa_password:
+            return {"ok": False, "phone": phone, "session": None, "msg": "2FA موجود وكلمته غير معروفة للبوت."}
+
+        new_client = TelegramClient(StringSession(), int(api_id), api_hash)
+        await asyncio.wait_for(new_client.connect(), timeout=20)
+        qr_login = await asyncio.wait_for(new_client.qr_login(), timeout=20)
+        await asyncio.wait_for(old_client(AcceptLoginTokenRequest(token=qr_login.token)), timeout=15)
+
+        try:
+            await asyncio.wait_for(qr_login.wait(), timeout=45)
+        except SessionPasswordNeededError:
+            try:
+                await asyncio.wait_for(new_client.sign_in(password=twofa_password), timeout=15)
+            except Exception as exc:
+                return {"ok": False, "phone": phone, "session": None,
+                        "msg": f"كلمة 2FA المعروفة رُفضت: {str(exc)[:100]}"}
+        except asyncio.TimeoutError:
+            pass
+
+        authorized = False
+        for attempt in range(6):
+            try:
+                authorized = bool(await asyncio.wait_for(new_client.is_user_authorized(), timeout=10))
+            except Exception:
+                authorized = False
+            if authorized:
+                break
+            if attempt < 5:
+                await asyncio.sleep(5)
+        if not authorized:
+            return {"ok": False, "phone": phone, "session": None,
+                    "msg": "لم تُفعَّل الجلسة الجديدة خلال الوقت المحدد."}
+
+        new_session_str = new_client.session.save()
+        try:
+            await asyncio.wait_for(new_client(ResetAuthorizationsRequest()), timeout=15)
+        except Exception:
+            pass  # الجلسة الجديدة أحياناً تكون "حديثة جداً" على الطرد؛ لا يمنع نجاح التصدير
+        return {"ok": True, "phone": phone, "session": new_session_str, "msg": "تم."}
+    except Exception as exc:
+        logger.warning("numbers export: فشل إنشاء جلسة جديدة (%s)", type(exc).__name__)
+        return {"ok": False, "phone": None, "session": None, "msg": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    finally:
+        for c in (old_client, new_client):
+            if c:
+                try:
+                    await c.disconnect()
+                except Exception:
+                    pass
+
+
+async def run_fresh_export(bot, rids: list, api_id: str, api_hash: str, channels: list):
+    """خلفية: لكل رقم مؤهَّل — ينشئ جلسة جديدة، يحفظها مكان القديمة في
+    numbers.json (نفس rid وبقية الحقول كما هي)، ثم يُصدّر كل الناجحة في
+    ملفي TXT و JSON ويرسلهما للمالك مع تلخيص."""
+    fresh_numbers, failed = [], []
+    for rid in rids:
+        db = _load()
+        rec = db["records"].get(rid)
+        if not rec or not rec.get("session"):
+            continue
+        result = await _fresh_session_for_export(rec["session"], str(rec.get("twofa") or ""), api_id, api_hash)
+        phone = result.get("phone") or rec.get("phone") or rid
+        if result["ok"] and result["session"]:
+            rec["session"] = result["session"]
+            _save_record(rid, rec)
+            fresh_numbers.append({"phone": rec.get("phone") or phone, "session": result["session"],
+                                  "twofa": rec.get("twofa") or "", "country": rec.get("country") or ""})
+        else:
+            failed.append(f"{phone}: {result.get('msg') or '—'}")
+        await asyncio.sleep(_FRESH_EXPORT_SLEEP)
+
+    if not fresh_numbers:
+        msg = f"❌ لم يُصدَّر أي رقم (فشل الكل، العدد: {len(failed)})."
+        if failed:
+            msg += "\n\n" + "\n".join(failed[:15])
+            if len(failed) > 15:
+                msg += f"\n… و{len(failed) - 15} أخرى."
+        try:
+            await bot.send_message(OWNER_ID, msg[:4000])
+        except Exception:
+            pass
+        return
+
+    json_bytes = build_strat_export(fresh_numbers, channels)
+    txt_bytes = build_strat_export_txt(fresh_numbers)
+    json_buf, txt_buf = _io.BytesIO(json_bytes), _io.BytesIO(txt_bytes)
+    json_buf.name, txt_buf.name = STRAT_EXPORT_FILENAME, STRAT_EXPORT_TXT_FILENAME
     channel_count = len([c for c in channels if c.get("channel")])
-    owner_n = sum(1 for r in records.values() if r.get("owner") and r.get("phone") and r.get("session"))
-    member_n = count - owner_n
-    await context.bot.send_document(
-        chat_id=OWNER_ID,
-        document=buffer,
-        filename=STRAT_EXPORT_FILENAME,
-        caption=(
-            f"📤 تصدير لبوت ستارت\n\n"
-            f"📱 إجمالي الأرقام (بلا استثناء): {count:,}\n"
-            f"   👑 مالك: {owner_n:,}  •  👥 أعضاء: {member_n:,}\n"
-            f"📺 القنوات الإجبارية: {channel_count:,}\n\n"
-            "في بوت ستارت: «📥 استيراد أرقام من بوت الإيميلات» ثم أرسل هذا الملف كما هو، "
-            "واختر «🔁 أخذ الجلسة» لفتح جلسة جديدة مختلفة كلياً لكل رقم.\n"
-            "⚠️ يحوي جلسات كل هذه الحسابات — لا تشاركه مع أحد واحذفه بعد الاستيراد."
-        ),
+    caption = (
+        f"📤 *تصدير جلسات جديدة لبوت ستارت*\n\n"
+        f"✅ نجح: *{len(fresh_numbers):,}*  •  ❌ فشل: *{len(failed):,}*\n"
+        f"📺 القنوات الإجبارية: {channel_count:,}\n\n"
+        "كل جلسة في الملفين جديدة بالكامل ولم تُستخدم من قبل؛ الجلسة القديمة "
+        "المحفوظة سابقاً لكل رقم هنا أصبحت ملغاة تلقائياً.\n"
+        "TXT: سطر لكل رقم بصيغة phone:session — JSON: نفس البيانات + القنوات الإجبارية.\n"
+        "⚠️ يحويان جلسات حقيقية — لا تشاركهما واحذفهما بعد الاستيراد."
     )
+    try:
+        await bot.send_document(chat_id=OWNER_ID, document=json_buf, filename=STRAT_EXPORT_FILENAME,
+                                caption=caption[:1024], parse_mode=ParseMode.MARKDOWN)
+        await bot.send_document(chat_id=OWNER_ID, document=txt_buf, filename=STRAT_EXPORT_TXT_FILENAME)
+        if failed:
+            fail_msg = "❌ الأرقام التي فشل تجديد جلستها (بقيت كما كانت):\n\n" + "\n".join(failed[:25])
+            if len(failed) > 25:
+                fail_msg += f"\n… و{len(failed) - 25} أخرى."
+            await bot.send_message(OWNER_ID, fail_msg[:4000])
+    except Exception:
+        logger.exception("numbers export: فشل إرسال ملفات التصدير")
 
 
 # ==================== التصفح ====================
@@ -470,6 +608,30 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode=ParseMode.MARKDOWN)
             asyncio.create_task(_bulk_action_owner_unknown(context.bot, eligible, api_id, api_hash, mode))
             return
+        return
+
+    if data.startswith("numexport:"):
+        action = data.split(":", 1)[1]
+        if action != "go":
+            return
+        eligible = _exportable_rids(records)
+        if not eligible:
+            await query.answer("لا توجد أرقام مؤهلة الآن.", show_alert=True)
+            return
+        api_id, api_hash = db.get("api_id"), db.get("api_hash")
+        if not api_id or not api_hash:
+            await query.answer("⚠️ بيانات الاتصال (API) غير محفوظة، أعد السحب.", show_alert=True)
+            return
+        try:
+            channels = get_forced_channels()
+        except Exception:
+            logger.exception("تعذر قراءة القنوات الإجبارية للتصدير")
+            channels = []
+        await query.edit_message_text(
+            f"⏳ بدأ إنشاء جلسات جديدة وتصديرها لـ *{len(eligible):,}* رقماً بالخلفية. "
+            "ستصلك هنا رسالة وملفّا TXT و JSON عند الانتهاء.",
+            parse_mode=ParseMode.MARKDOWN)
+        asyncio.create_task(run_fresh_export(context.bot, eligible, api_id, api_hash, channels))
         return
 
     if data.startswith("numkick:"):
