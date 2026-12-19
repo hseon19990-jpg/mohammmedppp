@@ -968,8 +968,17 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         from telegram_bot.numbers_broadcast import numbc_start
         await numbc_start(update, context)
     elif data == "numbcm_start":
-        from telegram_bot.numbers_broadcast import numbcm_prompt
-        await numbcm_prompt(update, context)
+        from telegram_bot.numbers_broadcast import numbcm_menu
+        await numbcm_menu(update, context)
+    elif data == "numbcm_manual":
+        from telegram_bot.numbers_broadcast import numbcm_manual_prompt
+        await numbcm_manual_prompt(update, context)
+    elif data == "numpick:start":
+        from telegram_bot.numbers_broadcast import numpick_start
+        await numpick_start(update, context)
+    elif data.startswith("numpick:"):
+        from telegram_bot.numbers_broadcast import numpick_router
+        await numpick_router(update, context)
     elif data.startswith(("numbt:", "numbp:", "numbsel:", "numbnext", "numbsend", "numbedit",
                           "numbcancel", "numbskip")):
         from telegram_bot.numbers_broadcast import numbc_router

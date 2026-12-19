@@ -13,12 +13,14 @@ import random
 
 from telegram_bot.core import *
 from telegram_bot.numbers_import import _load as _numbers_load
+from telegram_bot.numbers_import import _save as _numbers_save
 
 _PAGE_SIZE = 10
 _SEND_DELAY_RANGE = (3.0, 6.0)   # ثواني بين كل رسالة والأخرى
 _MAX_DIALOGS = 500
 _PROGRESS_EVERY = 10
 _MAX_ACCOUNTS = 10
+_PICK_PAGE_SIZE = 15
 
 NB_MSG_STEP = "numbc_msg_input"
 NB_LIST_STEP = "numbcm_list_input"
@@ -27,6 +29,11 @@ NB_LIST_STEP = "numbcm_list_input"
 # للحساب الحالي + طابور بقية الأرقام عند وضع «عدة أرقام»). لا تُحفظ على
 # القرص عمداً: جلسة مؤقتة لمدة التحضير والإرسال فقط.
 _FLOWS: Dict[int, dict] = {}
+
+# حالة شاشة «اختيار من قائمة» (اختيار الأرقام بالصح/الخطأ قبل بدء وضع عدة
+# أرقام) لكل مالك: كل الأرقام المؤهلة + المُحدَّد منها + الصفحة الحالية.
+# لا تُحفظ على القرص عمداً أيضاً، مؤقتة لمدة التحضير فقط.
+_PICKERS: Dict[int, dict] = {}
 
 
 def _kb(rows: List[list]) -> InlineKeyboardMarkup:
@@ -87,6 +94,60 @@ async def _connect_and_fetch(rid: str, db: dict):
     return client, phone, dialogs, None
 
 
+def _eligible_broadcast_rids(records: dict) -> list:
+    """كل الأرقام التي تملك جلسة فعالة (قابلة للإرسال منها)، مرتبة برقم الهاتف."""
+    items = [(rid, r) for rid, r in records.items() if str(r.get("session") or "").strip()]
+    items.sort(key=lambda kv: str(kv[1].get("phone") or ""))
+    return [rid for rid, _ in items]
+
+
+def _pick_label(rid: str, rec: dict) -> str:
+    phone = rec.get("phone") or rid
+    name = rec.get("name") or "…"
+    country = rec.get("country") or "🌍"
+    return f"{phone} — {name} — {country}"[:60]
+
+
+async def _ensure_names(rids: list, db: dict) -> None:
+    """يجلب اسم الحساب (get_me) لكل رقم من القائمة ليس له اسم مخزَّن بعد،
+    ويحفظه في ملف الأرقام ليُستخدم من الذاكرة في المرات القادمة."""
+    pending = [rid for rid in rids
+               if (rec := db["records"].get(rid)) and rec.get("session")
+               and not str(rec.get("name") or "").strip()]
+    if not pending:
+        return
+    api_id, api_hash = db.get("api_id"), db.get("api_hash")
+    if not api_id or not api_hash:
+        return
+    try:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+    except ImportError:
+        return
+    changed = False
+    for rid in pending:
+        rec = db["records"][rid]
+        client = TelegramClient(StringSession(rec["session"]), int(api_id), api_hash)
+        try:
+            await asyncio.wait_for(client.connect(), timeout=15)
+            if not await asyncio.wait_for(client.is_user_authorized(), timeout=8):
+                continue
+            me = await asyncio.wait_for(client.get_me(), timeout=10)
+            full = " ".join(p for p in (getattr(me, "first_name", None),
+                                        getattr(me, "last_name", None)) if p).strip()
+            rec["name"] = full or "بدون اسم"
+            changed = True
+        except Exception:
+            pass
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+    if changed:
+        _numbers_save(db)
+
+
 def _digits(text: str) -> str:
     return "".join(ch for ch in text if ch.isdigit())
 
@@ -137,7 +198,23 @@ async def numbc_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 
 # ==================== وضع عدة أرقام ====================
-async def numbcm_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def numbcm_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """شاشة اختيار طريقة تحديد الأرقام: من قائمة بالصح/الخطأ، أو كتابة يدوية."""
+    query = update.callback_query
+    owner_id = update.effective_user.id
+    if owner_id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    await query.answer()
+    await query.edit_message_text(
+        "📨 <b>رسالة من عدة أرقام</b>\n\nكيف تريد تحديد الأرقام؟",
+        parse_mode=ParseMode.HTML,
+        reply_markup=_kb([[("📋 اختيار من قائمة", "numpick:start")],
+                          [("✏️ كتابة الأرقام يدوياً", "numbcm_manual")],
+                          [("🔙 رجوع", "numbers_browse")]]))
+
+
+async def numbcm_manual_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     owner_id = update.effective_user.id
     if owner_id != OWNER_ID:
@@ -146,11 +223,11 @@ async def numbcm_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await query.answer()
     context.user_data["step"] = NB_LIST_STEP
     await query.edit_message_text(
-        f"📨 <b>رسالة من عدة أرقام</b>\n\n"
+        f"✏️ <b>كتابة الأرقام يدوياً</b>\n\n"
         f"أرسل أرقام الهواتف اللي تريدها (رقم بكل سطر أو مفصولة بفاصلة)، بحد أقصى {_MAX_ACCOUNTS} أرقام.\n"
         "يكفي آخر أرقام الهاتف المسجّل، ما تحتاج كتابته كامل.\n\n"
         "مثال:\n<code>+964790...\n+964770...</code>",
-        parse_mode=ParseMode.HTML, reply_markup=_kb([[("🔙 رجوع", "numbers_browse")]]))
+        parse_mode=ParseMode.HTML, reply_markup=_kb([[("🔙 رجوع", "numbcm_start")]]))
 
 
 async def handle_numbcm_list_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -165,17 +242,141 @@ async def handle_numbcm_list_input(update: Update, context: ContextTypes.DEFAULT
             reply_markup=_kb([[("🔙 رجوع", "numbers_browse")]]))
         return
     found = found[:_MAX_ACCOUNTS]
+    await _start_multi_flow(update, context, owner_id, found, not_found)
+
+
+async def _start_multi_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int,
+                             found: list, not_found: list | None = None) -> None:
+    """يبدأ تدفق «عدة أرقام» بعد تحديد الأرقام (سواء من الكتابة اليدوية أو
+    من شاشة الاختيار)، وينتقل مباشرة لطلب نص الرسالة."""
     await _cleanup_flow(owner_id)
-    _FLOWS[owner_id] = {"mode": "multi", "queue": found, "message": "", "results": [],
+    _FLOWS[owner_id] = {"mode": "multi", "queue": list(found), "message": "", "results": [],
                         "rid": None, "phone": None, "client": None, "dialogs": [], "selected": set(), "page": 0}
     note = ""
     if not_found:
         note = "\n⚠️ لم يتطابق: " + ", ".join(not_found[:10])
     context.user_data["step"] = NB_MSG_STEP
-    await update.message.reply_text(
-        f"✅ تم العثور على {len(found)} رقم.{note}\n\n"
-        "✏️ أرسل الآن نص الرسالة الواحدة التي ستُرسَل من كل هذه الأرقام (كل رقم لمحادثاته التي تختارها منه):",
-        reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
+    text = (f"✅ تم تحديد {len(found)} رقم.{note}\n\n"
+            "✏️ أرسل الآن نص الرسالة الواحدة التي ستُرسَل من كل هذه الأرقام (كل رقم لمحادثاته التي تختارها منه):")
+    query = update.callback_query
+    if query:
+        try:
+            await query.edit_message_text(text, reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
+            return
+        except Exception:
+            pass
+    await context.bot.send_message(update.effective_chat.id, text, reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
+
+
+# -------------------- شاشة اختيار من قائمة (صح/خطأ) --------------------
+async def numpick_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    owner_id = update.effective_user.id
+    if owner_id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    await query.answer()
+    db = _numbers_load()
+    rids = _eligible_broadcast_rids(db["records"])
+    if not rids:
+        await query.edit_message_text("📭 لا توجد أرقام بجلسة فعالة الآن.",
+                                      reply_markup=_kb([[("🔙 رجوع", "numbcm_start")]]))
+        return
+    _PICKERS[owner_id] = {"rids": rids, "selected": set(), "page": 0}
+    await query.edit_message_text("⏳ يتم تجهيز القائمة...")
+    await _show_picker(update, context, owner_id)
+
+
+async def _show_picker(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
+    state = _PICKERS.get(owner_id)
+    if not state:
+        return
+    rids, selected, page = state["rids"], state["selected"], state["page"]
+    pages = max(1, -(-len(rids) // _PICK_PAGE_SIZE))
+    page = max(0, min(page, pages - 1))
+    state["page"] = page
+    chunk = rids[page * _PICK_PAGE_SIZE:(page + 1) * _PICK_PAGE_SIZE]
+    db = _numbers_load()
+    await _ensure_names(chunk, db)
+    records = db["records"]
+    rows = []
+    for rid in chunk:
+        rec = records.get(rid) or {}
+        mark = "☑️" if rid in selected else "⬜️"
+        rows.append([(f"{mark} {_pick_label(rid, rec)}", f"numpick:t:{rid}")])
+    nav = []
+    if page > 0:
+        nav.append(("◀️ السابق", "numpick:p:prev"))
+    if page + 1 < pages:
+        nav.append(("التالي ▶️", "numpick:p:next"))
+    if nav:
+        rows.append(nav)
+    rows.append([("✅ تحديد الكل", "numpick:all"), ("◻️ إلغاء الكل", "numpick:none")])
+    rows.append([(f"➡️ متابعة ({len(selected)} مُحدَّد)", "numpick:go")])
+    rows.append([("❌ إلغاء", "numbers_browse")])
+    text = (f"📋 <b>اختيار أرقام للإرسال منها</b>\n\n"
+            f"الإجمالي: <b>{len(rids)}</b> رقم قابل للإرسال — صفحة {page + 1}/{pages}\n"
+            f"مُحدَّد حالياً: <b>{len(selected)}</b>\n\n"
+            "أشّر ✅ على الأرقام التي تريدها، أو اضغط «تحديد الكل» لتحديدها جميعاً، ثم اضغط «متابعة».")
+    query = update.callback_query
+    if query:
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=_kb(rows))
+            return
+        except Exception:
+            pass
+    await context.bot.send_message(update.effective_chat.id, text, parse_mode=ParseMode.HTML, reply_markup=_kb(rows))
+
+
+async def numpick_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    owner_id = update.effective_user.id
+    if owner_id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    state = _PICKERS.get(owner_id)
+    if not state:
+        await query.answer("⚠️ انتهت صلاحية القائمة، ابدأ من جديد.", show_alert=True)
+        return
+    data = query.data
+
+    if data.startswith("numpick:t:"):
+        rid = data.split(":", 2)[2]
+        if rid in state["selected"]:
+            state["selected"].discard(rid)
+        else:
+            state["selected"].add(rid)
+        await query.answer()
+        await _show_picker(update, context, owner_id)
+        return
+
+    if data.startswith("numpick:p:"):
+        state["page"] += 1 if data.endswith("next") else -1
+        await query.answer()
+        await _show_picker(update, context, owner_id)
+        return
+
+    if data == "numpick:all":
+        state["selected"] = set(state["rids"])
+        await query.answer(f"✅ حُدِّد كل الأرقام ({len(state['rids'])}).")
+        await _show_picker(update, context, owner_id)
+        return
+
+    if data == "numpick:none":
+        state["selected"] = set()
+        await query.answer()
+        await _show_picker(update, context, owner_id)
+        return
+
+    if data == "numpick:go":
+        if not state["selected"]:
+            await query.answer("⚠️ أشّر على رقم واحد على الأقل.", show_alert=True)
+            return
+        await query.answer()
+        found = [rid for rid in state["rids"] if rid in state["selected"]]
+        _PICKERS.pop(owner_id, None)
+        await _start_multi_flow(update, context, owner_id, found)
+        return
 
 
 async def _begin_next_account(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
