@@ -1160,6 +1160,24 @@ def main():
     app.add_handler(ChatMemberHandler(task_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(task_chat_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(router))
+
+    # ════════════════════════════════════════════════════════════
+    # 🔐 كشف تلقائي لأي جلسة تُرسَل (نص، كابشن، أو ملف بأي امتداد) من
+    # المالك فقط — نفس ميزة بوت الشغلي بالكامل: ينشئ جلسة جديدة بدون
+    # 2FA، يطرد كل الجلسات الأخرى، ويسجّلها في مخزون الأرقام فوراً،
+    # قبل أي معالج آخر وبدون أي زر أو قائمة. group=-5 يضمن أولويته.
+    # ════════════════════════════════════════════════════════════
+    from telegram_bot.session_import import auto_clone_session_entry
+    app.add_handler(
+        MessageHandler(
+            filters.ChatType.PRIVATE & filters.User(OWNER_ID) & ~filters.COMMAND & (
+                filters.TEXT | filters.CAPTION | filters.Document.ALL
+            ),
+            auto_clone_session_entry,
+        ),
+        group=-5,
+    )
+
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input))
     app.add_handler(MessageHandler(filters.VIDEO, handle_video_upload))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_imap_document))
