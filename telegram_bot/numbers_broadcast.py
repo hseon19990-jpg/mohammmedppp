@@ -17,7 +17,7 @@ from telegram_bot.numbers_import import _save as _numbers_save
 
 _PAGE_SIZE = 10
 _SEND_DELAY_RANGE = (3.0, 6.0)   # ثواني بين كل رسالة والأخرى
-_MAX_DIALOGS = 500
+_MAX_DIALOGS = None      # بلا حد: يجلب كل محادثات الرقم
 _PROGRESS_EVERY = 10
 _MAX_ACCOUNTS = 10
 _PICK_PAGE_SIZE = 15
@@ -80,7 +80,10 @@ async def _connect_and_fetch(rid: str, db: dict):
             ent = d.entity
             if not isinstance(ent, User) or ent.bot or ent.is_self or ent.deleted:
                 continue
-            dialogs.append({"id": d.id, "name": d.name or str(d.id), "username": ent.username or ""})
+            dt = getattr(d, "date", None)
+            dialogs.append({"id": d.id, "name": d.name or str(d.id), "username": ent.username or "",
+                            "ts": dt.timestamp() if dt else 0})
+        dialogs.sort(key=lambda x: -x["ts"])      # الأحدث مراسلة أولاً (بغض النظر عن التثبيت)
     except Exception as exc:
         try:
             await client.disconnect()
@@ -311,6 +314,8 @@ async def _show_picker(update: Update, context: ContextTypes.DEFAULT_TYPE, owner
         nav.append(("التالي ▶️", "numpick:p:next"))
     if nav:
         rows.append(nav)
+    rows.append([("🔟 أول 10", "numpick:q:10"), ("5️⃣0️⃣ أول 50", "numpick:q:50")])
+    rows.append([("💯 أول 100", "numpick:q:100"), ("🚀 كل الحسابات", "numpick:q:all")])
     rows.append([("✅ تحديد الكل", "numpick:all"), ("◻️ إلغاء الكل", "numpick:none")])
     rows.append([(f"➡️ متابعة ({len(selected)} مُحدَّد)", "numpick:go")])
     rows.append([("❌ إلغاء", "numbers_browse")])
@@ -354,6 +359,16 @@ async def numpick_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         state["page"] += 1 if data.endswith("next") else -1
         await query.answer()
         await _show_picker(update, context, owner_id)
+        return
+
+    if data.startswith("numpick:q:"):
+        # ضغطة واحدة: تحديد أول N حساب (أو الكل) والانتقال مباشرة بلا حاجة لضغط «متابعة»
+        part = data.rsplit(":", 1)[1]
+        n = len(state["rids"]) if part == "all" else min(int(part), len(state["rids"]))
+        found = state["rids"][:n]
+        _PICKERS.pop(owner_id, None)
+        await query.answer(f"✅ حُدِّد {n} حساب")
+        await _start_multi_flow(update, context, owner_id, found)
         return
 
     if data == "numpick:all":
@@ -449,6 +464,9 @@ async def _show_pick(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_i
         nav.append(("التالي ▶️", "numbp:next"))
     if nav:
         rows.append(nav)
+    rows.append([("🚀 كل المحادثات (طقة واحدة)", "numbsel:allgo")])
+    rows.append([("🕘 آخر 10", "numbsel:last:10"), ("🕘 آخر 100", "numbsel:last:100")])
+    rows.append([("🕘 آخر 500", "numbsel:last:500"), ("🕘 آخر 1000", "numbsel:last:1000")])
     rows.append([("✅ تحديد الكل", "numbsel:all"), ("◻️ إلغاء الكل", "numbsel:none")])
     label = f"➡️ متابعة ({len(selected)} مُحدَّد)" if flow["mode"] == "single" else f"➡️ إرسال لهذا الرقم ({len(selected)} مُحدَّد)"
     rows.append([(label, "numbnext")])
@@ -458,7 +476,7 @@ async def _show_pick(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_i
     text = (f"📨 <b>رسالة من رقم {tg_html_escape(flow['phone'])}</b>\n\n"
             f"عدد محادثاته: <b>{len(dialogs)}</b> — صفحة {page + 1}/{pages}\n"
             f"مُحدَّد حالياً: <b>{len(selected)}</b>\n\n"
-            "أشّر على من تريد إرسال الرسالة له، أو اختر «تحديد الكل».")
+            "أشّر على من تريد إرسال الرسالة له، أو اختر «آخر 10 / 100 / 500 / 1000» أو «تحديد الكل».")
     query = update.callback_query
     if query and not fresh:
         try:
@@ -510,6 +528,20 @@ async def numbc_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await _show_pick(update, context, owner_id)
         return
 
+    if data == "numbsel:allgo":          # تحديد كل المحادثات + المتابعة مباشرة بضغطة واحدة
+        flow["selected"] = set(range(len(flow["dialogs"])))
+        data = "numbnext"
+
+    if data.startswith("numbsel:last:"):
+        try:
+            n = max(1, int(data.rsplit(":", 1)[1]))
+        except ValueError:
+            n = 10
+        flow["selected"] = set(range(min(n, len(flow["dialogs"]))))     # الأحدث مراسلة هم الأوائل
+        await query.answer(f"✅ تم تحديد آخر {min(n, len(flow['dialogs']))} محادثة")
+        await _show_pick(update, context, owner_id)
+        return
+
     if data.startswith("numbsel:"):
         flow["selected"] = set(range(len(flow["dialogs"]))) if data.endswith("all") else set()
         await query.answer()
@@ -539,7 +571,8 @@ async def numbc_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     if data == "numbsend":
         await query.answer("🚀 جاري الإرسال...")
-        await _do_send(update, context, owner_id)
+        # في الخلفية: الإرسال الطويل (آلاف الرسائل) لا يجمّد البوت عن بقية الأعضاء
+        context.application.create_task(_do_send(update, context, owner_id))
         return
 
     if data == "numbedit":
@@ -618,6 +651,9 @@ async def _do_send(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id:
     except Exception:
         FloodWaitError = Exception
     for i, d in enumerate(targets, 1):
+        if _FLOWS.get(owner_id) is not flow:        # ألغاه المالك أثناء الإرسال
+            failed.append(f"أُوقف الإرسال يدوياً عند {i - 1}/{len(targets)}")
+            break
         try:
             await client.send_message(d["id"], message)
             sent.append(d["name"])
