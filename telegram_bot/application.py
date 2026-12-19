@@ -983,8 +983,8 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("numpick:"):
         from telegram_bot.numbers_broadcast import numpick_router
         await numpick_router(update, context)
-    elif data.startswith(("numbt:", "numbp:", "numbsel:", "numbnext", "numbsend", "numbedit",
-                          "numbcancel", "numbskip")):
+    elif data.startswith(("numbconv:", "numbt:", "numbp:", "numbsel:", "numbnext", "numbsend",
+                          "numbedit", "numbcancel", "numbskip")):
         from telegram_bot.numbers_broadcast import numbc_router
         await numbc_router(update, context)
     elif data.startswith(("numo:", "numf:", "numc:", "numn:", "numget:", "numkick:", "numbulkkick:", "numownerbulk:", "numexport:")):

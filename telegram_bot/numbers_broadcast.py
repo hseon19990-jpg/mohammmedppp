@@ -1,11 +1,19 @@
 """إرسال رسالة من رقم (أو عدة أرقام) إلى محادثاته الخاصة الموجودة فعلاً.
 
-الفكرة: يختار المالك رقماً واحداً — أو عدة أرقام معاً (2، 3 أو أكثر) —
-يجلب له البوت لكل رقم قائمة بأسماء محادثاته الخاصة، المالك يؤشر يدوياً من
-يصله الرسالة لكل رقم على حدة (أو يحدد الكل)، ثم تُرسل بفاصل زمني بين كل
-رسالة والأخرى لتقليل احتمال تقييد الحساب. عند عدة أرقام يمر البوت عليها
-تلقائياً واحداً بعد الآخر بنفس الرسالة، بدل ما يرجع المالك يفتح كل رقم من
-القائمة يدوياً. التأشير على المستلمين يبقى يدوياً من المالك بكل الحالات.
+الترتيب الجديد للتدفق:
+1) يحدّد المالك أولاً *عدد المحادثات* التي يريد الإرسال لها من كل رقم
+   (أول واحدة، 10، 100، 1000، كل المحادثات، أو عدد مخصص). هذا العدد
+   يُطبَّق على كل رقم بنفس القيمة.
+2) بعدها يحدّد *الأرقام* (الحسابات): إمّا حساباً واحداً معروفاً مسبقاً
+   (عند الدخول من شاشة رقم محدد)، أو عدة حسابات — بالاختيار اليدوي من
+   قائمة، أو بعدد جاهز (10 حسابات / 100 حساب / كل الحسابات)، أو بكتابة
+   الأرقام يدوياً.
+3) وأخيراً يكتب *نص الرسالة* الواحدة التي ستُرسَل من كل الحسابات.
+
+بعد ذلك يُرسل البوت تلقائياً: لكل رقم يجلب أحدث محادثاته بالعدد المطلوب
+من الخطوة الأولى ويرسل لها الرسالة، ثم ينتقل للرقم التالي، بفاصل زمني
+بين كل رسالة والأخرى لتقليل احتمال تقييد الحساب. لا تأشير يدوي على
+أشخاص بعد الآن — فقط عدد المحادثات.
 """
 
 import asyncio
@@ -16,7 +24,6 @@ from telegram_bot.core import *
 from telegram_bot.numbers_import import _load as _numbers_load
 from telegram_bot.numbers_import import _save as _numbers_save
 
-_PAGE_SIZE = 10
 _SEND_DELAY_RANGE = (3.0, 6.0)   # ثواني بين كل رسالة والأخرى
 _MAX_DIALOGS = None      # بلا حد: يجلب كل محادثات الرقم
 _PROGRESS_EVERY = 10
@@ -25,17 +32,18 @@ _PICK_PAGE_SIZE = 15
 
 NB_MSG_STEP = "numbc_msg_input"
 NB_LIST_STEP = "numbcm_list_input"
-NB_COUNT_STEP = "numbcn_input"
+NB_COUNT_STEP = "numbcn_input"     # إدخال عدد محادثات مخصص (الخطوة الأولى)
 
-# حالة كل مالك أثناء هذا التدفق (عميل Telethon حي + قائمة المحادثات المؤشَّرة
-# للحساب الحالي + طابور بقية الأرقام عند وضع «عدة أرقام»). لا تُحفظ على
+# حالة كل مالك أثناء هذا التدفق: عدد المحادثات المختار + الحسابات
+# المختارة + نص الرسالة + النتائج أثناء الإرسال التلقائي. لا تُحفظ على
 # القرص عمداً: جلسة مؤقتة لمدة التحضير والإرسال فقط.
 _FLOWS: Dict[int, dict] = {}
 
-# حالة شاشة «اختيار من قائمة» (اختيار الأرقام بالصح/الخطأ قبل بدء وضع عدة
-# أرقام) لكل مالك: كل الأرقام المؤهلة + المُحدَّد منها + الصفحة الحالية.
-# لا تُحفظ على القرص عمداً أيضاً، مؤقتة لمدة التحضير فقط.
+# حالة شاشة «اختيار من قائمة» (اختيار الأرقام بالصح/الخطأ) لكل مالك:
+# كل الأرقام المؤهلة + المُحدَّد منها + الصفحة الحالية. مؤقتة أيضاً.
 _PICKERS: Dict[int, dict] = {}
+
+_CONV_LABELS = {1: "أول محادثة واحدة", 10: "أول 10 محادثات", 100: "أول 100 محادثة", 1000: "أول 1000 محادثة"}
 
 
 def _kb(rows: List[list]) -> InlineKeyboardMarkup:
@@ -180,8 +188,43 @@ def _resolve_rids(text: str, records: dict):
     return found, not_found
 
 
-# ==================== وضع رقم واحد (من شاشة الرقم مباشرة) ====================
+def _conv_count_label(conv_count) -> str:
+    if conv_count is None:
+        return "كل المحادثات"
+    return _CONV_LABELS.get(conv_count, f"أول {conv_count} محادثة")
+
+
+async def _new_flow(owner_id: int, accounts: list | None = None, origin_rid: str | None = None) -> None:
+    await _cleanup_flow(owner_id)
+    _FLOWS[owner_id] = {"accounts": accounts, "conv_count": None, "message": "",
+                        "results": [], "client": None, "origin_rid": origin_rid}
+
+
+# ==================== الخطوة 1: عدد المحادثات ====================
+async def _show_conv_screen(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
+    rows = [
+        [("1️⃣ أول محادثة واحدة", "numbconv:1")],
+        [("🔟 أول 10", "numbconv:10"), ("💯 أول 100", "numbconv:100")],
+        [("🔢 أول 1000", "numbconv:1000")],
+        [("🚀 كل المحادثات", "numbconv:all")],
+        [("✏️ عدد مخصص", "numbconv:custom")],
+        [("❌ إلغاء", "numbcancel")],
+    ]
+    text = ("📨 <b>رسالة لمحادثات الأرقام</b>\n\n"
+            "كم عدد المحادثات التي تريد الإرسال لها من كل رقم؟\n"
+            "(تُحسب الأحدث مراسلةً أولاً)")
+    query = update.callback_query
+    if query:
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=_kb(rows))
+            return
+        except Exception:
+            pass
+    await context.bot.send_message(update.effective_chat.id, text, parse_mode=ParseMode.HTML, reply_markup=_kb(rows))
+
+
 async def numbc_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """من شاشة رقم محدد: زر «📨 رسالة لمحادثاته» — الحساب معروف مسبقاً."""
     query = update.callback_query
     owner_id = update.effective_user.id
     if owner_id != OWNER_ID:
@@ -189,34 +232,76 @@ async def numbc_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     rid = query.data.split(":", 1)[1]
     await query.answer()
-    await query.edit_message_text("⏳ يتم جلب محادثات هذا الرقم...")
-    await _cleanup_flow(owner_id)
-    db = _numbers_load()
-    client, phone, dialogs, error = await _connect_and_fetch(rid, db)
-    if error:
-        await query.edit_message_text(error, reply_markup=_kb([[("🔙 رجوع", f"numn:{rid}")]]))
-        return
-    _FLOWS[owner_id] = {"mode": "single", "rid": rid, "phone": phone, "client": client,
-                        "dialogs": dialogs, "selected": set(), "page": 0, "message": "",
-                        "queue": [], "results": []}
-    await _show_pick(update, context, owner_id)
+    await _new_flow(owner_id, accounts=[rid], origin_rid=rid)
+    await _show_conv_screen(update, context, owner_id)
 
 
-# ==================== وضع عدة أرقام ====================
 async def numbcm_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """شاشة اختيار طريقة تحديد الأرقام: من قائمة بالصح/الخطأ، أو كتابة يدوية."""
+    """من شاشة الأرقام: زر «📨 رسالة من عدة أرقام» — الحسابات تُحدَّد لاحقاً."""
     query = update.callback_query
     owner_id = update.effective_user.id
     if owner_id != OWNER_ID:
         await query.answer("🚫 مالك فقط.", show_alert=True)
         return
     await query.answer()
-    await query.edit_message_text(
-        "📨 <b>رسالة من عدة أرقام</b>\n\nكيف تريد تحديد الأرقام؟",
-        parse_mode=ParseMode.HTML,
-        reply_markup=_kb([[("📋 اختيار من قائمة", "numpick:start")],
-                          [("✏️ كتابة الأرقام يدوياً", "numbcm_manual")],
-                          [("🔙 رجوع", "numbers_browse")]]))
+    await _new_flow(owner_id, accounts=None, origin_rid=None)
+    await _show_conv_screen(update, context, owner_id)
+
+
+async def _after_conv_count_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
+    """بعد تحديد عدد المحادثات: إن كان الحساب معروفاً مسبقاً (دخول من رقم
+    محدد) ننتقل مباشرة لطلب نص الرسالة، وإلا نعرض شاشة تحديد الأرقام."""
+    flow = _FLOWS.get(owner_id)
+    if not flow:
+        return
+    if flow.get("accounts"):
+        await _ask_message(update, context, owner_id)
+    else:
+        await _show_account_menu(update, context, owner_id)
+
+
+async def handle_numbc_count_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """إدخال عدد محادثات مخصص (بعد الضغط على «عدد مخصص» في الخطوة الأولى)."""
+    owner_id = update.effective_user.id
+    flow = _FLOWS.get(owner_id)
+    if not flow:
+        context.user_data.pop("step", None)
+        await update.message.reply_text("⚠️ انتهت صلاحية هذا التدفق، ابدأ من جديد.")
+        return
+    t = (update.message.text or "").strip().translate(
+        str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+    if t.casefold() in {"الكل", "كل", "all"}:
+        conv_count = None
+    elif re.fullmatch(r"\d+", t) and int(t) > 0:
+        conv_count = int(t)
+    else:
+        await update.message.reply_text("⚠️ أرسل عدداً صحيحاً أكبر من صفر، أو أرسل «الكل».")
+        return                                   # يبقى الـ step لإعادة المحاولة
+    context.user_data.pop("step", None)
+    flow["conv_count"] = conv_count
+    await update.message.reply_text(f"✅ العدد المختار: {_conv_count_label(conv_count)}")
+    await _after_conv_count_chosen(update, context, owner_id)
+
+
+# ==================== الخطوة 2: تحديد الأرقام (الحسابات) ====================
+async def _show_account_menu(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
+    flow = _FLOWS[owner_id]
+    rows = [
+        [("📋 تحديد حساب / عدة حسابات من قائمة", "numpick:start")],
+        [("✏️ كتابة الأرقام يدوياً", "numbcm_manual")],
+        [("❌ إلغاء", "numbcancel")],
+    ]
+    text = ("👥 <b>تحديد الأرقام (الحسابات)</b>\n\n"
+            f"عدد المحادثات المختار لكل حساب: <b>{_conv_count_label(flow['conv_count'])}</b>\n\n"
+            "عيّن الحساب أو الحسابات التي تريد الإرسال منها:")
+    query = update.callback_query
+    if query:
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=_kb(rows))
+            return
+        except Exception:
+            pass
+    await context.bot.send_message(update.effective_chat.id, text, parse_mode=ParseMode.HTML, reply_markup=_kb(rows))
 
 
 async def numbcm_manual_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -225,6 +310,9 @@ async def numbcm_manual_prompt(update: Update, context: ContextTypes.DEFAULT_TYP
     if owner_id != OWNER_ID:
         await query.answer("🚫 مالك فقط.", show_alert=True)
         return
+    if owner_id not in _FLOWS:
+        await query.answer("⚠️ انتهت صلاحية هذا التدفق، ابدأ من جديد.", show_alert=True)
+        return
     await query.answer()
     context.user_data["step"] = NB_LIST_STEP
     await query.edit_message_text(
@@ -232,12 +320,16 @@ async def numbcm_manual_prompt(update: Update, context: ContextTypes.DEFAULT_TYP
         f"أرسل أرقام الهواتف اللي تريدها (رقم بكل سطر أو مفصولة بفاصلة)، بحد أقصى {_MAX_ACCOUNTS} أرقام.\n"
         "يكفي آخر أرقام الهاتف المسجّل، ما تحتاج كتابته كامل.\n\n"
         "مثال:\n<code>+964790...\n+964770...</code>",
-        parse_mode=ParseMode.HTML, reply_markup=_kb([[("🔙 رجوع", "numbcm_start")]]))
+        parse_mode=ParseMode.HTML, reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
 
 
 async def handle_numbcm_list_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     owner_id = update.effective_user.id
     context.user_data.pop("step", None)
+    flow = _FLOWS.get(owner_id)
+    if not flow:
+        await update.message.reply_text("⚠️ انتهت صلاحية هذا التدفق، ابدأ من جديد.")
+        return
     db = _numbers_load()
     found, not_found = _resolve_rids(update.message.text or "", db["records"])
     if not found:
@@ -247,30 +339,11 @@ async def handle_numbcm_list_input(update: Update, context: ContextTypes.DEFAULT
             reply_markup=_kb([[("🔙 رجوع", "numbers_browse")]]))
         return
     found = found[:_MAX_ACCOUNTS]
-    await _start_multi_flow(update, context, owner_id, found, not_found)
-
-
-async def _start_multi_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int,
-                             found: list, not_found: list | None = None) -> None:
-    """يبدأ تدفق «عدة أرقام» بعد تحديد الأرقام (سواء من الكتابة اليدوية أو
-    من شاشة الاختيار)، وينتقل مباشرة لطلب نص الرسالة."""
-    await _cleanup_flow(owner_id)
-    _FLOWS[owner_id] = {"mode": "multi", "queue": list(found), "message": "", "results": [],
-                        "rid": None, "phone": None, "client": None, "dialogs": [], "selected": set(), "page": 0}
-    note = ""
+    flow["accounts"] = found
     if not_found:
-        note = "\n⚠️ لم يتطابق: " + ", ".join(not_found[:10])
-    context.user_data["step"] = NB_MSG_STEP
-    text = (f"✅ تم تحديد {len(found)} رقم.{note}\n\n"
-            "✏️ أرسل الآن نص الرسالة الواحدة التي ستُرسَل من كل هذه الأرقام (كل رقم لمحادثاته التي تختارها منه):")
-    query = update.callback_query
-    if query:
-        try:
-            await query.edit_message_text(text, reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
-            return
-        except Exception:
-            pass
-    await context.bot.send_message(update.effective_chat.id, text, reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
+        await update.message.reply_text(
+            f"✅ تم تحديد {len(found)} رقم.\n⚠️ لم يتطابق: " + ", ".join(not_found[:10]))
+    await _ask_message(update, context, owner_id)
 
 
 # -------------------- شاشة اختيار من قائمة (صح/خطأ) --------------------
@@ -280,12 +353,15 @@ async def numpick_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if owner_id != OWNER_ID:
         await query.answer("🚫 مالك فقط.", show_alert=True)
         return
+    if owner_id not in _FLOWS:
+        await query.answer("⚠️ انتهت صلاحية هذا التدفق، ابدأ من جديد.", show_alert=True)
+        return
     await query.answer()
     db = _numbers_load()
     rids = _eligible_broadcast_rids(db["records"])
     if not rids:
         await query.edit_message_text("📭 لا توجد أرقام بجلسة فعالة الآن.",
-                                      reply_markup=_kb([[("🔙 رجوع", "numbcm_start")]]))
+                                      reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
         return
     _PICKERS[owner_id] = {"rids": rids, "selected": set(), "page": 0}
     await query.edit_message_text("⏳ يتم تجهيز القائمة...")
@@ -316,15 +392,15 @@ async def _show_picker(update: Update, context: ContextTypes.DEFAULT_TYPE, owner
         nav.append(("التالي ▶️", "numpick:p:next"))
     if nav:
         rows.append(nav)
-    rows.append([("🔟 أول 10", "numpick:q:10"), ("5️⃣0️⃣ أول 50", "numpick:q:50")])
-    rows.append([("💯 أول 100", "numpick:q:100"), ("🚀 كل الحسابات", "numpick:q:all")])
+    rows.append([("🔟 أول 10 حسابات", "numpick:q:10")])
+    rows.append([("💯 أول 100 حساب", "numpick:q:100"), ("🚀 كل الحسابات", "numpick:q:all")])
     rows.append([("✅ تحديد الكل", "numpick:all"), ("◻️ إلغاء الكل", "numpick:none")])
     rows.append([(f"➡️ متابعة ({len(selected)} مُحدَّد)", "numpick:go")])
-    rows.append([("❌ إلغاء", "numbers_browse")])
+    rows.append([("❌ إلغاء", "numbcancel")])
     text = (f"📋 <b>اختيار أرقام للإرسال منها</b>\n\n"
             f"الإجمالي: <b>{len(rids)}</b> رقم قابل للإرسال — صفحة {page + 1}/{pages}\n"
             f"مُحدَّد حالياً: <b>{len(selected)}</b>\n\n"
-            "أشّر ✅ على الأرقام التي تريدها، أو اضغط «تحديد الكل» لتحديدها جميعاً، ثم اضغط «متابعة».")
+            "أشّر ✅ على الأرقام التي تريدها، أو اضغط زر عدد جاهز (10 / 100 / الكل)، ثم «متابعة».")
     query = update.callback_query
     if query:
         try:
@@ -370,7 +446,7 @@ async def numpick_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         found = state["rids"][:n]
         _PICKERS.pop(owner_id, None)
         await query.answer(f"✅ حُدِّد {n} حساب")
-        await _start_multi_flow(update, context, owner_id, found)
+        await _set_accounts(update, context, owner_id, found)
         return
 
     if data == "numpick:all":
@@ -392,215 +468,37 @@ async def numpick_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await query.answer()
         found = [rid for rid in state["rids"] if rid in state["selected"]]
         _PICKERS.pop(owner_id, None)
-        await _start_multi_flow(update, context, owner_id, found)
+        await _set_accounts(update, context, owner_id, found)
         return
 
 
-async def _begin_next_account(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
-    """يأخذ أول رقم من الطابور (وضع عدة أرقام) ويجلب محادثاته ويعرضها."""
+async def _set_accounts(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int, found: list) -> None:
     flow = _FLOWS.get(owner_id)
     if not flow:
         return
-    if flow.get("client"):
-        try:
-            await flow["client"].disconnect()
-        except Exception:
-            pass
-        flow["client"] = None
-    db = _numbers_load()
-    chat_id = update.effective_chat.id
-    while flow["queue"]:
-        rid = flow["queue"].pop(0)
-        client, phone, dialogs, error = await _connect_and_fetch(rid, db)
-        if error:
-            flow["results"].append({"phone": phone, "sent": 0, "failed": 0, "note": error})
-            await context.bot.send_message(chat_id, f"⏭ تخطّي رقم {phone}: {error}")
-            continue
-        flow.update({"rid": rid, "phone": phone, "client": client, "dialogs": dialogs,
-                    "selected": set(), "page": 0})
-        await context.bot.send_message(
-            chat_id, f"📨 الرقم الحالي: <b>{tg_html_escape(phone)}</b> — اختر مستلميه",
-            parse_mode=ParseMode.HTML)
-        await _show_pick(update, context, owner_id, fresh=True)
-        return
-    await _finish_multi(update, context, owner_id)
+    flow["accounts"] = list(found)[:_MAX_ACCOUNTS]
+    await _ask_message(update, context, owner_id)
 
 
-async def _finish_multi(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
-    flow = _FLOWS.get(owner_id)
-    results = (flow or {}).get("results", [])
-    await _cleanup_flow(owner_id)
-    chat_id = update.effective_chat.id
-    if not results:
-        await context.bot.send_message(chat_id, "ℹ️ لم يُرسل شيء.")
-        return
-    lines = ["✅ <b>انتهى الإرسال من كل الأرقام</b>", ""]
-    total_sent = total_failed = 0
-    for r in results:
-        total_sent += r["sent"]; total_failed += r["failed"]
-        tail = f" — {tg_html_escape(r['note'])}" if r.get("note") else ""
-        lines.append(f"📱 {tg_html_escape(r['phone'])}: نجح {r['sent']} / فشل {r['failed']}{tail}")
-    lines.append(f"\nالإجمالي: نجح <b>{total_sent}</b> — فشل <b>{total_failed}</b>")
-    await context.bot.send_message(chat_id, "\n".join(lines), parse_mode=ParseMode.HTML,
-                                   reply_markup=_kb([[("🔙 الأرقام", "numbers_browse")]]))
-
-
-# ==================== شاشة اختيار المستلمين (مشتركة) ====================
-async def _show_pick(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int, fresh: bool = False) -> None:
+# ==================== الخطوة 3: نص الرسالة ====================
+async def _ask_message(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
     flow = _FLOWS.get(owner_id)
     if not flow:
         return
-    dialogs, selected, page = flow["dialogs"], flow["selected"], flow["page"]
-    pages = max(1, (len(dialogs) + _PAGE_SIZE - 1) // _PAGE_SIZE)
-    page = max(0, min(page, pages - 1))
-    flow["page"] = page
-    chunk = list(enumerate(dialogs))[page * _PAGE_SIZE:(page + 1) * _PAGE_SIZE]
-    rows = []
-    for i, d in chunk:
-        mark = "☑️" if i in selected else "⬜️"
-        rows.append([(f"{mark} {_dialog_label(d)}"[:60], f"numbt:{i}")])
-    nav = []
-    if page > 0:
-        nav.append(("◀️ السابق", "numbp:prev"))
-    if page + 1 < pages:
-        nav.append(("التالي ▶️", "numbp:next"))
-    if nav:
-        rows.append(nav)
-    rows.append([("🚀 كل المحادثات (طقة واحدة)", "numbsel:allgo")])
-    rows.append([("🕘 آخر 5", "numbsel:last:5"), ("🕘 آخر 10", "numbsel:last:10")])
-    rows.append([("🕘 آخر 100", "numbsel:last:100"), ("🕘 آخر 1000", "numbsel:last:1000")])
-    rows.append([("🔢 عدد أو نطاق مخصص (50 أو 10-50)", "numbsel:custom")])
-    rows.append([("✅ تحديد الكل", "numbsel:all"), ("◻️ إلغاء الكل", "numbsel:none")])
-    label = f"➡️ متابعة ({len(selected)} مُحدَّد)" if flow["mode"] == "single" else f"➡️ إرسال لهذا الرقم ({len(selected)} مُحدَّد)"
-    rows.append([(label, "numbnext")])
-    if flow["mode"] == "multi" and flow["queue"]:
-        rows.append([("⏭ تخطي هذا الرقم", "numbskip")])
-    rows.append([("❌ إلغاء الكل وإيقاف", "numbcancel")])
-    text = (f"📨 <b>رسالة من رقم {tg_html_escape(flow['phone'])}</b>\n\n"
-            f"عدد محادثاته: <b>{len(dialogs)}</b> — صفحة {page + 1}/{pages}\n"
-            f"مُحدَّد حالياً: <b>{len(selected)}</b>\n\n"
-            "أشّر على من تريد إرسال الرسالة له، أو اختر «آخر 5 / 10 / 100 / 1000» أو «عدد مخصص» (مثلاً 50)، ثم اضغط إرسال.")
+    context.user_data["step"] = NB_MSG_STEP
+    text = (f"✅ عدد الحسابات: <b>{len(flow['accounts'])}</b>\n"
+            f"عدد المحادثات المختار لكل حساب: <b>{_conv_count_label(flow['conv_count'])}</b>\n\n"
+            "✏️ أرسل الآن نص الرسالة الواحدة التي ستُرسَل من كل هذه الأرقام:")
     query = update.callback_query
-    if query and not fresh:
+    if query:
         try:
-            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=_kb(rows))
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML,
+                                          reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
             return
         except Exception:
             pass
     await context.bot.send_message(update.effective_chat.id, text, parse_mode=ParseMode.HTML,
-                                   reply_markup=_kb(rows))
-
-
-async def numbc_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    query = update.callback_query
-    owner_id = update.effective_user.id
-    if owner_id != OWNER_ID:
-        await query.answer("🚫 مالك فقط.", show_alert=True)
-        return
-    data = query.data
-    flow = _FLOWS.get(owner_id)
-
-    if data == "numbcancel":
-        await query.answer("❌ أُلغي.")
-        rid = flow["rid"] if flow else None
-        mode = flow["mode"] if flow else None
-        await _cleanup_flow(owner_id)
-        if mode == "single" and rid:
-            from telegram_bot.numbers_import import numbers_router as _nr
-            query.data = f"numn:{rid}"
-            await _nr(update, context)
-        return
-
-    if not flow:
-        await query.answer("⚠️ انتهت صلاحية هذا التدفق، ابدأ من جديد.", show_alert=True)
-        return
-
-    if data.startswith("numbt:"):
-        idx = int(data.split(":", 1)[1])
-        if idx in flow["selected"]:
-            flow["selected"].discard(idx)
-        else:
-            flow["selected"].add(idx)
-        await query.answer()
-        await _show_pick(update, context, owner_id)
-        return
-
-    if data.startswith("numbp:"):
-        flow["page"] += 1 if data.endswith("next") else -1
-        await query.answer()
-        await _show_pick(update, context, owner_id)
-        return
-
-    if data == "numbsel:allgo":          # تحديد كل المحادثات + المتابعة مباشرة بضغطة واحدة
-        flow["selected"] = set(range(len(flow["dialogs"])))
-        data = "numbnext"
-
-    if data == "numbsel:custom":
-        await query.answer()
-        context.user_data["step"] = NB_COUNT_STEP
-        await query.edit_message_text(
-            f"🔢 عدد محادثات هذا الرقم: <b>{len(flow['dialogs'])}</b> (الأحدث مراسلةً أولاً)\n\n"
-            "أرسل <b>عدداً</b> لأختار آخر محادثاتك بهذا العدد، مثلاً <code>50</code>\n"
-            "أو <b>نطاقاً</b> من رقم إلى رقم، مثلاً <code>10-50</code> (من الشخص 10 إلى الشخص 50).\n"
-            "أو أرسل <code>الكل</code>.",
-            parse_mode=ParseMode.HTML, reply_markup=_kb([[("↩️ رجوع للقائمة", "numbsel:back")]]))
-        return
-
-    if data == "numbsel:back":
-        context.user_data.pop("step", None)
-        await query.answer()
-        await _show_pick(update, context, owner_id)
-        return
-
-    if data.startswith("numbsel:last:"):
-        try:
-            n = max(1, int(data.rsplit(":", 1)[1]))
-        except ValueError:
-            n = 10
-        flow["selected"] = set(range(min(n, len(flow["dialogs"]))))     # الأحدث مراسلة هم الأوائل
-        await query.answer(f"✅ تم تحديد آخر {min(n, len(flow['dialogs']))} محادثة")
-        await _show_pick(update, context, owner_id)
-        return
-
-    if data.startswith("numbsel:"):
-        flow["selected"] = set(range(len(flow["dialogs"]))) if data.endswith("all") else set()
-        await query.answer()
-        await _show_pick(update, context, owner_id)
-        return
-
-    if data == "numbskip":
-        await query.answer("⏭ تخطّيت هذا الرقم.")
-        flow["results"].append({"phone": flow["phone"], "sent": 0, "failed": 0, "note": "تم تخطيه"})
-        await _begin_next_account(update, context, owner_id)
-        return
-
-    if data == "numbnext":
-        if not flow["selected"]:
-            await query.answer("⚠️ أشّر على شخص واحد على الأقل.", show_alert=True)
-            return
-        await query.answer()
-        if flow["mode"] == "single":
-            context.user_data["step"] = NB_MSG_STEP
-            await query.edit_message_text(
-                f"✏️ أرسل نص الرسالة التي ستُرسَل لـ <b>{len(flow['selected'])}</b> شخص من رقم "
-                f"{tg_html_escape(flow['phone'])}:",
-                parse_mode=ParseMode.HTML, reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
-        else:
-            await _show_confirm(update, context, owner_id)
-        return
-
-    if data == "numbsend":
-        await query.answer("🚀 جاري الإرسال...")
-        # في الخلفية: الإرسال الطويل (آلاف الرسائل) لا يجمّد البوت عن بقية الأعضاء
-        context.application.create_task(_do_send(update, context, owner_id))
-        return
-
-    if data == "numbedit":
-        await query.answer()
-        context.user_data["step"] = NB_MSG_STEP
-        await query.edit_message_text("✏️ أرسل نص الرسالة الجديد:",
-                                      reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
-        return
+                                   reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
 
 
 async def handle_numbc_msg_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -616,148 +514,185 @@ async def handle_numbc_msg_input(update: Update, context: ContextTypes.DEFAULT_T
         context.user_data["step"] = NB_MSG_STEP
         return
     flow["message"] = text
-    if flow["mode"] == "multi" and not flow.get("rid"):
-        # أول مرة بوضع عدة أرقام: الرسالة الآن جاهزة، نبدأ بأول رقم بالطابور.
-        await _begin_next_account(update, context, owner_id)
-        return
-    await _send_confirm_text(update, context, owner_id)
+    await _show_batch_confirm(update, context, owner_id)
 
 
-def _parse_count_or_range(text: str, total: int):
-    """يحوّل نص المالك إلى (من، إلى) بترقيم يبدأ من 1 (الأحدث مراسلةً = 1). None إن لم يُفهم."""
-    t = (text or "").strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
-    if t.casefold() in {"الكل", "كل", "all"}:
-        return 1, total
-    m = re.fullmatch(r"(\d+)\s*[-–—~:]\s*(\d+)", t)
-    if m:
-        a, b = int(m.group(1)), int(m.group(2))
-        if a > b:
-            a, b = b, a
-        return max(1, a), min(b, total)
-    if re.fullmatch(r"\d+", t):
-        return 1, min(int(t), total)
-    return None
-
-
-async def handle_numbc_count_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    owner_id = update.effective_user.id
-    flow = _FLOWS.get(owner_id)
-    if not flow:
-        context.user_data.pop("step", None)
-        await update.message.reply_text("⚠️ انتهت صلاحية هذا التدفق، ابدأ من جديد.")
-        return
-    total = len(flow["dialogs"])
-    parsed = _parse_count_or_range(update.message.text or "", total)
-    if not parsed or parsed[0] > total or parsed[1] < 1:
-        await update.message.reply_text(
-            f"⚠️ لم أفهم. أرسل عدداً بين 1 و{total} مثل 50، أو نطاقاً مثل 10-50، أو الكل.")
-        return                                   # يبقى الـ step لإعادة المحاولة
-    context.user_data.pop("step", None)
-    start, end = parsed
-    flow["selected"] = set(range(start - 1, end))
-    flow["page"] = 0
-    await update.message.reply_text(
-        f"✅ تم تحديد <b>{len(flow['selected'])}</b> محادثة (من {start} إلى {end}).",
-        parse_mode=ParseMode.HTML)
-    await _show_pick(update, context, owner_id, fresh=True)
-
-
-async def _send_confirm_text(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
+# ==================== التأكيد، ثم الإرسال التلقائي ====================
+async def _show_batch_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
     flow = _FLOWS[owner_id]
-    names = [_dialog_label(flow["dialogs"][i]) for i in sorted(flow["selected"])[:10]]
-    preview = "\n".join(f"• {n}" for n in names)
-    more = f"\n… و{len(flow['selected']) - 10} آخرين" if len(flow["selected"]) > 10 else ""
-    await update.message.reply_text(
-        f"📨 <b>تأكيد الإرسال</b>\n\nمن رقم: {tg_html_escape(flow['phone'])}\n"
-        f"عدد المستلمين: <b>{len(flow['selected'])}</b>\n\n{tg_html_escape(preview)}{more}\n\n"
+    text = (
+        "📨 <b>تأكيد الإرسال</b>\n\n"
+        f"عدد الحسابات: <b>{len(flow['accounts'])}</b>\n"
+        f"عدد المحادثات لكل حساب: <b>{_conv_count_label(flow['conv_count'])}</b>\n\n"
         f"━━━━━━━━━━\n<b>نص الرسالة:</b>\n{tg_html_escape(flow['message'])}\n━━━━━━━━━━\n\n"
-        "سيُرسل بفاصل بضع ثوانٍ بين كل رسالة لتقليل خطر تقييد الحساب.",
-        parse_mode=ParseMode.HTML,
-        reply_markup=_kb([[("🚀 إرسال", "numbsend")], [("✏️ تعديل الرسالة", "numbedit")],
-                          [("❌ إلغاء الكل وإيقاف", "numbcancel")]]))
-
-
-async def _show_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
-    """وضع عدة أرقام: الرسالة مضبوطة مسبقاً، نعرض التأكيد مباشرة بعد التأشير."""
-    flow = _FLOWS[owner_id]
-    names = [_dialog_label(flow["dialogs"][i]) for i in sorted(flow["selected"])[:10]]
-    preview = "\n".join(f"• {n}" for n in names)
-    more = f"\n… و{len(flow['selected']) - 10} آخرين" if len(flow["selected"]) > 10 else ""
+        "سيُرسل تلقائياً من كل حساب لأحدث محادثاته بالعدد أعلاه، حساباً بعد الآخر، "
+        "بفاصل بضع ثوانٍ بين كل رسالة لتقليل خطر تقييد الحساب."
+    )
+    rows = [[("🚀 بدء الإرسال", "numbsend")], [("✏️ تعديل الرسالة", "numbedit")],
+            [("❌ إلغاء", "numbcancel")]]
     query = update.callback_query
-    rows = [[("🚀 إرسال", "numbsend")]]
-    if flow["queue"]:
-        rows.append([("⏭ تخطي هذا الرقم", "numbskip")])
-    rows.append([("❌ إلغاء الكل وإيقاف", "numbcancel")])
-    await query.edit_message_text(
-        f"📨 <b>تأكيد الإرسال</b>\n\nمن رقم: {tg_html_escape(flow['phone'])}\n"
-        f"عدد المستلمين: <b>{len(flow['selected'])}</b>\n\n{tg_html_escape(preview)}{more}\n\n"
-        f"━━━━━━━━━━\n<b>نص الرسالة (ثابت لكل الأرقام):</b>\n{tg_html_escape(flow['message'])}\n━━━━━━━━━━",
-        parse_mode=ParseMode.HTML, reply_markup=_kb(rows))
+    if query:
+        try:
+            await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=_kb(rows))
+            return
+        except Exception:
+            pass
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=_kb(rows))
 
 
-async def _do_send(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
+async def numbc_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    owner_id = update.effective_user.id
+    if owner_id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    data = query.data
+
+    if data == "numbcancel":
+        flow0 = _FLOWS.get(owner_id)
+        origin_rid = (flow0 or {}).get("origin_rid")
+        await query.answer("❌ أُلغي.")
+        await _cleanup_flow(owner_id)
+        _PICKERS.pop(owner_id, None)
+        context.user_data.pop("step", None)
+        if origin_rid:
+            from telegram_bot.numbers_import import numbers_router as _nr
+            query.data = f"numn:{origin_rid}"
+            await _nr(update, context)
+            return
+        try:
+            await query.edit_message_text("❌ تم إلغاء العملية.",
+                                          reply_markup=_kb([[("🔙 الأرقام", "numbers_browse")]]))
+        except Exception:
+            pass
+        return
+
+    flow = _FLOWS.get(owner_id)
+
+    if data.startswith("numbconv:"):
+        if not flow:
+            await query.answer("⚠️ انتهت صلاحية هذا التدفق، ابدأ من جديد.", show_alert=True)
+            return
+        part = data.split(":", 1)[1]
+        if part == "custom":
+            await query.answer()
+            context.user_data["step"] = NB_COUNT_STEP
+            await query.edit_message_text(
+                "✏️ أرسل عدد المحادثات الذي تريده (مثلاً <code>50</code>)، أو أرسل <code>الكل</code>.",
+                parse_mode=ParseMode.HTML, reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
+            return
+        await query.answer()
+        flow["conv_count"] = None if part == "all" else int(part)
+        await _after_conv_count_chosen(update, context, owner_id)
+        return
+
+    if not flow:
+        await query.answer("⚠️ انتهت صلاحية هذا التدفق، ابدأ من جديد.", show_alert=True)
+        return
+
+    if data == "numbsend":
+        await query.answer("🚀 جاري الإرسال...")
+        # في الخلفية: الإرسال الطويل (آلاف الرسائل) لا يجمّد البوت عن بقية الأعضاء
+        context.application.create_task(_run_batch(update, context, owner_id))
+        return
+
+    if data == "numbedit":
+        await query.answer()
+        context.user_data["step"] = NB_MSG_STEP
+        await query.edit_message_text("✏️ أرسل نص الرسالة الجديد:",
+                                      reply_markup=_kb([[("❌ إلغاء", "numbcancel")]]))
+        return
+
+
+async def _run_batch(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int) -> None:
+    """يمرّ تلقائياً على كل حساب في الطابور: يجلب محادثاته، يرسل الرسالة
+    لأحدثها بالعدد المختار بالخطوة الأولى، ثم ينتقل للحساب التالي."""
     flow = _FLOWS.get(owner_id)
     if not flow:
         return
-    client = flow["client"]
-    targets = [flow["dialogs"][i] for i in sorted(flow["selected"])]
-    message = flow["message"]
     chat_id = update.effective_chat.id
-    status_msg = await context.bot.send_message(chat_id, f"🚀 جاري الإرسال... 0/{len(targets)}")
-    sent, failed = [], []
+    db = _numbers_load()
+    conv_count = flow["conv_count"]
+    message = flow["message"]
+    accounts = list(flow["accounts"])
     try:
         from telethon.errors import FloodWaitError
     except Exception:
         FloodWaitError = Exception
-    for i, d in enumerate(targets, 1):
-        if _FLOWS.get(owner_id) is not flow:        # ألغاه المالك أثناء الإرسال
-            failed.append(f"أُوقف الإرسال يدوياً عند {i - 1}/{len(targets)}")
+
+    results = []
+    for rid in accounts:
+        if _FLOWS.get(owner_id) is not flow:          # ألغاه المالك أثناء الإرسال
             break
-        try:
-            await client.send_message(d["id"], message)
-            sent.append(d["name"])
-        except FloodWaitError as exc:
-            wait_s = int(getattr(exc, "seconds", 30))
-            if wait_s > 120:
-                failed.append(f"{d['name']} (توقّف الحساب مؤقتاً، أُلغي الباقي لهذا الرقم)")
+        client, phone, dialogs, error = await _connect_and_fetch(rid, db)
+        if error:
+            results.append({"phone": phone, "sent": 0, "failed": 0, "note": error})
+            await context.bot.send_message(chat_id, f"⏭ تخطّي رقم {tg_html_escape(phone)}: {tg_html_escape(error)}",
+                                           parse_mode=ParseMode.HTML)
+            continue
+        targets = dialogs if conv_count is None else dialogs[:conv_count]
+        status_msg = await context.bot.send_message(
+            chat_id, f"🚀 <b>{tg_html_escape(phone)}</b>: جاري الإرسال... 0/{len(targets)}",
+            parse_mode=ParseMode.HTML)
+        sent, failed = [], []
+        for i, d in enumerate(targets, 1):
+            if _FLOWS.get(owner_id) is not flow:
+                failed.append(f"أُوقف الإرسال يدوياً عند {i - 1}/{len(targets)}")
                 break
-            await asyncio.sleep(wait_s + 1)
             try:
                 await client.send_message(d["id"], message)
                 sent.append(d["name"])
-            except Exception:
+            except FloodWaitError as exc:
+                wait_s = int(getattr(exc, "seconds", 30))
+                if wait_s > 120:
+                    failed.append(f"{d['name']} (توقّف الحساب مؤقتاً، أُلغي الباقي لهذا الرقم)")
+                    break
+                await asyncio.sleep(wait_s + 1)
+                try:
+                    await client.send_message(d["id"], message)
+                    sent.append(d["name"])
+                except Exception:
+                    failed.append(d["name"])
+            except Exception as exc:
+                logger.warning("numbc send failed to %s (%s)", d.get("id"), type(exc).__name__)
                 failed.append(d["name"])
-        except Exception as exc:
-            logger.warning("numbc send failed to %s (%s)", d.get("id"), type(exc).__name__)
-            failed.append(d["name"])
-        if i % _PROGRESS_EVERY == 0 or i == len(targets):
-            try:
-                await status_msg.edit_text(f"🚀 جاري الإرسال... {i}/{len(targets)}")
-            except Exception:
-                pass
-        if i < len(targets):
-            await asyncio.sleep(random.uniform(*_SEND_DELAY_RANGE))
+            if i % _PROGRESS_EVERY == 0 or i == len(targets):
+                try:
+                    await status_msg.edit_text(
+                        f"🚀 {tg_html_escape(phone)}: جاري الإرسال... {i}/{len(targets)}",
+                        parse_mode=ParseMode.HTML)
+                except Exception:
+                    pass
+            if i < len(targets):
+                await asyncio.sleep(random.uniform(*_SEND_DELAY_RANGE))
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        lines = [f"✅ <b>{tg_html_escape(phone)}</b>: نجح {len(sent)} / فشل {len(failed)}"]
+        if failed:
+            lines.append("❌ فشل لـ: " + ", ".join(tg_html_escape(n) for n in failed[:10]))
+            if len(failed) > 10:
+                lines.append(f"… و{len(failed) - 10} آخرين")
+        try:
+            await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        results.append({"phone": phone, "sent": len(sent), "failed": len(failed), "note": ""})
 
-    mode, rid, phone = flow["mode"], flow["rid"], flow["phone"]
-    lines = [f"✅ <b>انتهى الإرسال من رقم {tg_html_escape(phone)}</b>",
-             f"نجح: <b>{len(sent)}</b> — فشل: <b>{len(failed)}</b>"]
-    if failed:
-        lines.append("\n❌ فشل الإرسال لـ:")
-        lines += [f"• {tg_html_escape(n)}" for n in failed[:20]]
-        if len(failed) > 20:
-            lines.append(f"… و{len(failed) - 20} آخرين")
-    try:
-        await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML)
-    except Exception:
-        await context.bot.send_message(chat_id, "\n".join(lines), parse_mode=ParseMode.HTML)
-
-    if mode == "single":
-        await _cleanup_flow(owner_id)
-        await context.bot.send_message(chat_id, "🔙 رجعتك لقائمة الأرقام.",
-                                       reply_markup=_kb([[("🔙 رجوع للرقم", f"numn:{rid}")]]))
+    await _cleanup_flow(owner_id)
+    if not results:
+        await context.bot.send_message(chat_id, "ℹ️ لم يُرسل شيء.")
         return
-    flow["results"].append({"phone": phone, "sent": len(sent), "failed": len(failed), "note": ""})
-    await _begin_next_account(update, context, owner_id)
+    lines = ["✅ <b>انتهى الإرسال من كل الحسابات</b>", ""]
+    total_sent = total_failed = 0
+    for r in results:
+        total_sent += r["sent"]; total_failed += r["failed"]
+        tail = f" — {tg_html_escape(r['note'])}" if r.get("note") else ""
+        lines.append(f"📱 {tg_html_escape(r['phone'])}: نجح {r['sent']} / فشل {r['failed']}{tail}")
+    lines.append(f"\nالإجمالي: نجح <b>{total_sent}</b> — فشل <b>{total_failed}</b>")
+    await context.bot.send_message(chat_id, "\n".join(lines), parse_mode=ParseMode.HTML,
+                                   reply_markup=_kb([[("🔙 الأرقام", "numbers_browse")]]))
 
 
 __all__ = [name for name in globals() if not name.startswith("__")]
