@@ -9,8 +9,24 @@ import secrets
 
 from telegram_bot.core import *
 from telegram_bot.tasks import (
-    _show, _alert, _apply_credit, _balance_text, TASK_STAR_CENTS,
+    _alert, _apply_credit, _balance_text, TASK_STAR_CENTS,
 )
+
+
+async def _show(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, buttons: list):
+    """نفس عرض tasks._show لكن الأزرار عمودية (زر واحد في كل سطر)."""
+    markup = kb_column(buttons)
+    if update.callback_query:
+        try:
+            await update.callback_query.edit_message_text(
+                text, parse_mode=ParseMode.HTML, reply_markup=markup,
+                disable_web_page_preview=True)
+            return
+        except Exception:
+            pass
+    await context.bot.send_message(
+        update.effective_chat.id, text, parse_mode=ParseMode.HTML,
+        reply_markup=markup, disable_web_page_preview=True)
 from telegram_bot.smm_local import quote as smm_quote, place_order as smm_place_order, service_price as smm_service_price
 
 

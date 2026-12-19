@@ -836,7 +836,7 @@ async def master_balances_menu(update: Update, context: ContextTypes.DEFAULT_TYP
         f"📦 <b>الحد الأدنى:</b> <code>{MASTER_BALANCE_MIN_UNITS} وحدة</code>\n\n"
         f"اختر ما تريد شراءه:",
         parse_mode=ParseMode.HTML,
-        reply_markup=kb_vertical(buttons))
+        reply_markup=kb_column(buttons))
 
 
 async def master_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1044,7 +1044,7 @@ async def complete_order_callback(update: Update, context: ContextTypes.DEFAULT_
         return
     await query.edit_message_text(
         details, parse_mode=ParseMode.HTML,
-        reply_markup=kb_vertical([
+        reply_markup=kb_column([
             ("✅ تأكيد الإكمال", f"confirm_complete_order:{code}"),
             ("❌ إلغاء", "noop"),
         ]))
@@ -1124,7 +1124,7 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
         await send_message("🛒 *قسم السحب*\nاختر الفئة:",
                            parse_mode=ParseMode.MARKDOWN,
-                           reply_markup=kb_vertical(buttons))
+                           reply_markup=kb_column(buttons))
         return
     buttons = [(f"📂 {cat['name']}", f"user_category:{cat['id']}") for cat in categories]
     if master_on:
@@ -1136,7 +1136,7 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
     await send_message("🛒 *قسم السحب*\nاختر الفئة:",
                        parse_mode=ParseMode.MARKDOWN,
-                       reply_markup=kb_vertical(buttons))
+                       reply_markup=kb_column(buttons))
 
 
 async def user_category_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1158,7 +1158,7 @@ async def user_category_menu(update: Update, context: ContextTypes.DEFAULT_TYPE)
     buttons = [(f"🛒 {s['name']} - ${s['price']:.2f}", f"user_buy:{s['id']}:{cat_id}") for s in services]
     buttons.append(("🔙 قسم السحب", "withdraw_store"))
     await query.edit_message_text(f"📂 *{category['name']}*", parse_mode=ParseMode.MARKDOWN,
-                                  reply_markup=kb_vertical(buttons))
+                                  reply_markup=kb_column(buttons))
 
 
 async def user_buy_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1684,7 +1684,7 @@ async def tutorials(update: Update, context: ContextTypes.DEFAULT_TYPE):
             buttons.append((name, f"play_video:{key}"))
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
     await query.edit_message_text("📺 *اختر الدرس:*", parse_mode=ParseMode.MARKDOWN,
-                                  reply_markup=kb_vertical(buttons))
+                                  reply_markup=kb_column(buttons))
 
 
 async def play_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1751,7 +1751,7 @@ async def referral_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if get_ref_contest().get("active"):
         buttons.append(("🏆 مسابقة الإحالات", "rc_view"))
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
-    await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
+    await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN, reply_markup=kb_column(buttons))
 
 
 async def copy_referral(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1765,7 +1765,7 @@ async def copy_referral(update: Update, context: ContextTypes.DEFAULT_TYPE):
     buttons = [("🔗 رابط الإحالة", "referral_menu"),
                ("🔙 القائمة الرئيسية", "main_menu")]
     await query.edit_message_text(f"📋 *رابطك:*\n\n`{link}`", parse_mode=ParseMode.MARKDOWN,
-                                  reply_markup=kb_vertical(buttons))
+                                  reply_markup=kb_column(buttons))
 
 
 async def referral_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1795,7 +1795,7 @@ async def referral_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"👤 حساب الإحالة الثاني (يجب أن تصله الإحالة): `{config.get('ref2_expected_referrer') or 'غير مضبوط'}`\n"
         f"🔑 مفتاح PARTNER\\_API\\_KEY: {key_state}\n"
         f"🔑 مفتاح المهام والشحن: {'✅ مضبوط' if get_task_link_key() else '❌ غير مضبوط'}",
-        parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
+        parse_mode=ParseMode.MARKDOWN, reply_markup=kb_column(buttons))
 
 
 async def set_ref2_setting(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2335,7 +2335,7 @@ async def rc_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buttons.append(("🆕 إنشاء مسابقة جديدة", "rc_create"))
     buttons.append(("🔙 إعدادات الإحالة", "referral_settings"))
     await query.edit_message_text("🏆 *مسابقة الإحالات (إحالة البوت الأول)*\n\n" + _contest_summary(contest),
-                                  parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
+                                  parse_mode=ParseMode.MARKDOWN, reply_markup=kb_column(buttons))
 
 
 PRIZES_HELP = ("أرسل الجوائز، *سطر لكل مركز*:\n"
@@ -3122,7 +3122,7 @@ async def owner_store_section(update: Update, context: ContextTypes.DEFAULT_TYPE
     buttons.append(("🗑️ حذف فئة", "store_delete_category_menu"))
     buttons.append(("🔙 إعدادات المالك", "owner_panel"))
     await query.edit_message_text("🛒 *إدارة المبيعات*", parse_mode=ParseMode.MARKDOWN,
-                                  reply_markup=kb_vertical(buttons))
+                                  reply_markup=kb_column(buttons))
 
 
 async def toggle_tg_lion_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3160,7 +3160,7 @@ async def store_delete_category_menu(update: Update, context: ContextTypes.DEFAU
         "⚠️ <b>حذف الفئة يحذف كل الخدمات داخلها نهائياً.</b>\n\n"
         "اختر الفئة:",
         parse_mode=ParseMode.MARKDOWN,
-        reply_markup=kb_vertical(buttons))
+        reply_markup=kb_column(buttons))
 
 
 async def store_delete_category_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3186,7 +3186,7 @@ async def store_delete_category_confirm(update: Update, context: ContextTypes.DE
         f"📦 <b>الخدمات:</b> {n}\n\n"
         f"🚨 <b>سيتم حذف الفئة وكل خدماتها نهائياً!</b>",
         parse_mode=ParseMode.HTML,
-        reply_markup=kb_vertical([
+        reply_markup=kb_column([
             ("✅ نعم، احذف نهائياً", f"store_delete_category_execute:{cat_id}"),
             ("❌ إلغاء", "store_delete_category_menu"),
         ]))
@@ -3252,7 +3252,7 @@ async def store_category_menu(update: Update, context: ContextTypes.DEFAULT_TYPE
         ("🔙 المبيعات", "store_section"),
     ]
     await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN,
-                                  reply_markup=kb_vertical(buttons))
+                                  reply_markup=kb_column(buttons))
 
 
 async def store_add_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3290,7 +3290,7 @@ async def store_edit_service(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 f"service_detail:{cat_id}:{s['id']}") for s in services]
     buttons.append(("🔙 الفئة", f"store_category:{cat_id}"))
     await query.edit_message_text("✏️ *اختر الخدمة:*", parse_mode=ParseMode.MARKDOWN,
-                                  reply_markup=kb_vertical(buttons))
+                                  reply_markup=kb_column(buttons))
 
 
 async def store_delete_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3313,7 +3313,7 @@ async def store_delete_service(update: Update, context: ContextTypes.DEFAULT_TYP
                 f"store_delete_service_confirm:{cat_id}:{s['id']}") for s in services]
     buttons.append(("🔙 الفئة", f"store_category:{cat_id}"))
     await query.edit_message_text("🗑️ *حذف خدمة*", parse_mode=ParseMode.MARKDOWN,
-                                  reply_markup=kb_vertical(buttons))
+                                  reply_markup=kb_column(buttons))
 
 
 async def store_delete_service_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3341,7 +3341,7 @@ async def store_delete_service_confirm(update: Update, context: ContextTypes.DEF
         f"🛒 الاسم: {html.escape(service['name'])}\n\n"
         f"سيتم الحذف نهائياً — لا يمكن التراجع.",
         parse_mode=ParseMode.HTML,
-        reply_markup=kb_vertical([
+        reply_markup=kb_column([
             ("✅ نعم، احذف", f"delete_service:{cat_id}:{service_id}"),
             ("❌ إلغاء", f"service_detail:{cat_id}:{service_id}"),
         ]))
@@ -3419,7 +3419,7 @@ async def service_detail(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("🔙 الفئة", f"store_category:{cat_id}"),
     ]
     await query.edit_message_text(msg, parse_mode=ParseMode.MARKDOWN,
-                                  reply_markup=kb_vertical(buttons))
+                                  reply_markup=kb_column(buttons))
 
 
 async def store_edit_field(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3671,7 +3671,7 @@ async def _get_smm_services() -> Optional[dict]:
 
 async def _smm_all_show(update: Update, context: ContextTypes.DEFAULT_TYPE,
                         text: str, buttons: list):
-    await _send_or_edit(update, context, text, kb_vertical(buttons))
+    await _send_or_edit(update, context, text, kb_column(buttons))
 
 
 async def smm_all_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):

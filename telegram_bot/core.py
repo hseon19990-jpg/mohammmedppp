@@ -2013,6 +2013,48 @@ def format_order_details_html(order: dict) -> str:
 
 
 # ==================== KEYBOARD HELPERS ====================
+# ==================== ألوان الأزرار (Bot API: style = primary/success/danger) ====================
+# أزرق للعام، أخضر للتأكيد والشحن والبيع والشراء، أحمر للإلغاء والحذف.
+_DANGER_WORDS = ("إلغاء", "الغاء", "حذف", "🗑", "رفض", "❌")
+_SUCCESS_WORDS = ("✅", "تأكيد", "شحن", "بيع", "شراء")
+
+
+def _button_style(text: str) -> str:
+    t = str(text or "")
+    if any(w in t for w in _DANGER_WORDS):
+        return "danger"
+    if any(w in t for w in _SUCCESS_WORDS):
+        return "success"
+    return "primary"
+
+
+_orig_button_init = InlineKeyboardButton.__init__
+
+
+def _styled_button_init(self, *args, **kwargs):
+    text = args[0] if args else kwargs.get("text", "")
+    api_kwargs = dict(kwargs.get("api_kwargs") or {})
+    api_kwargs.setdefault("style", _button_style(text))
+    kwargs["api_kwargs"] = api_kwargs
+    _orig_button_init(self, *args, **kwargs)
+
+
+InlineKeyboardButton.__init__ = _styled_button_init
+
+
+def kb_column(buttons: List[Union[tuple, list, InlineKeyboardButton]]) -> InlineKeyboardMarkup:
+    """كل زر في سطر مستقل (عمودي فقط). القوائم الداخلية تبقى صفاً واحداً كما هي."""
+    rows = []
+    for button in buttons:
+        if isinstance(button, tuple) and len(button) == 2:
+            rows.append([InlineKeyboardButton(button[0], callback_data=button[1])])
+        elif isinstance(button, InlineKeyboardButton):
+            rows.append([button])
+        elif isinstance(button, list):
+            rows.append([InlineKeyboardButton(btn[0], callback_data=btn[1]) for btn in button])
+    return InlineKeyboardMarkup(rows)
+
+
 def kb_vertical(buttons: List[Union[tuple, list, InlineKeyboardButton]]) -> InlineKeyboardMarkup:
     rows = []
     pending_button = None
