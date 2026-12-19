@@ -368,6 +368,16 @@ def panel_balance(panel: int, _url: Optional[str] = None, _key: Optional[str] = 
     return {"ok": False, "error": "network" if kind == "unknown" else "bad_response"}
 
 
+_PANEL_FUNDS_MARKERS = ("not enough funds", "insufficient", "low balance", "no funds", "not enough balance",
+                        "balance is not enough", "balance too low", "funds", "رصيد")
+
+
+def _is_panel_funds_error(message: str) -> bool:
+    """هل رفض موقع الرشق الطلب بسبب نقص رصيدنا لديه (وليس بسبب الرابط أو الخدمة)؟"""
+    low = str(message or "").lower()
+    return any(marker in low for marker in _PANEL_FUNDS_MARKERS)
+
+
 def place_order(ref: str, uid: int, service_id: int, quantity: int, link: str, stars: int) -> dict:
     """ينفّذ الطلب على موقع الرشق. يعيد status = ok | failed | unknown.
 
@@ -398,6 +408,8 @@ def place_order(ref: str, uid: int, service_id: int, quantity: int, link: str, s
         err = str((payload or {}).get("error") or kind)[:200]
         rec.update(status="failed", error=err)
         save_json(SMM_ORDERS_DB, orders)
+        if _is_panel_funds_error(err):
+            return {"ok": False, "status": "failed", "error": "panel_funds"}
         return {"ok": False, "status": "failed", "error": "panel_error"}
     rec.update(status="unknown")
     save_json(SMM_ORDERS_DB, orders)

@@ -156,6 +156,10 @@ async def smm_buy_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         fresh = get_user(uid)
         _apply_credit(fresh, cents, f"SMM order refund: {flow['name']}")
         save_user(uid, fresh)
+        if result.get("error") == "panel_funds":
+            # رصيدنا لدى موقع الرشق لا يكفي: نخفي السبب عن العضو (المبلغ يُعاد له بصمت)
+            await _show(update, context, "حدث خطأ ما، يرجى المحاولة مرة أخرى في وقت لاحق.", back)
+            return
         why = ("تغيّر السعر، أعد الطلب." if result.get("error") == "price_changed"
                else "رفض موقع الرشق الطلب، تأكد من الرابط ثم أعد المحاولة.")
         await _show(update, context, f"❌ {why}\n💰 أُعيد المبلغ إلى رصيدك.", back)
