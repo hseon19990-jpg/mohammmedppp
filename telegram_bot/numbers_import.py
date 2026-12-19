@@ -124,6 +124,75 @@ async def pull_numbers_button(update: Update, context: ContextTypes.DEFAULT_TYPE
         reply_markup=back)
 
 
+# ==================== التصدير لبوت ستارت ====================
+STRAT_EXPORT_FORMAT = "emailbot-numbers-v1"
+STRAT_EXPORT_FILENAME = "emailbot_numbers_for_strat.json"
+
+
+def build_strat_export(records: dict, channels: list) -> tuple:
+    """يبني ملف التصدير: أرقام المالك التي لها جلسة + القنوات الإجبارية.
+
+    أرقام الأعضاء (المؤجرة/المشارَكة) لا تُصدَّر: ملكيتها وحصصها مرتبطة بنظامها
+    وليست أرقاماً يملكها المالك مباشرة. يعيد (bytes, عدد الأرقام).
+    """
+    numbers = []
+    for rec in records.values():
+        phone = str(rec.get("phone") or "").strip()
+        session = str(rec.get("session") or "").strip()
+        if not rec.get("owner") or not phone or not session:
+            continue
+        numbers.append({
+            "phone": phone,
+            "session": session,
+            "twofa": str(rec.get("twofa") or "").strip(),
+            "country": rec.get("country") or "",
+        })
+    payload = {
+        "format": STRAT_EXPORT_FORMAT,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "numbers": numbers,
+        "forced_channels": [
+            {"channel": str(c.get("channel") or ""), "link": str(c.get("link") or "")}
+            for c in channels if c.get("channel")
+        ],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8"), len(numbers)
+
+
+async def numbers_export_strat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    records = _load()["records"]
+    try:
+        channels = get_forced_channels()
+    except Exception:
+        logger.exception("تعذر قراءة القنوات الإجبارية للتصدير")
+        channels = []
+    data, count = build_strat_export(records, channels)
+    if not count:
+        await query.answer("⚠️ لا توجد أرقام مالك لها جلسة للتصدير.", show_alert=True)
+        return
+    await query.answer("⏳ جارٍ تجهيز الملف...")
+    import io as _io
+    buffer = _io.BytesIO(data)
+    buffer.name = STRAT_EXPORT_FILENAME
+    channel_count = len([c for c in channels if c.get("channel")])
+    await context.bot.send_document(
+        chat_id=OWNER_ID,
+        document=buffer,
+        filename=STRAT_EXPORT_FILENAME,
+        caption=(
+            f"📤 تصدير لبوت ستارت\n\n"
+            f"📱 أرقام المالك: {count:,}\n"
+            f"📺 القنوات الإجبارية: {channel_count:,}\n\n"
+            "في بوت ستارت: «📥 استيراد أرقام من بوت الإيميلات» ثم أرسل هذا الملف كما هو.\n"
+            "⚠️ يحوي جلسات حساباتك — لا تشاركه مع أحد واحذفه بعد الاستيراد."
+        ),
+    )
+
+
 # ==================== التصفح ====================
 def _group(records: dict, owner: bool | None = None, known: bool | None = None) -> dict:
     """يُصفّي السجلات: owner=True يعني أرقام المالك فقط (bool(owner) حقل السجل)،
@@ -171,6 +240,8 @@ async def numbers_browse(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     if bulk_n:
         buttons.append((f"🚪 طرد وإعادة تعيين 2FA لكل المجهولة ({bulk_n})", "numbulkkick:confirm"))
+    if owner_n:
+        buttons.append((f"📤 تصدير لبوت ستارت ({owner_n})", "numexport:strat"))
     buttons.append(("🔙 إعدادات المالك", "owner_panel"))
     text = (f"📱 *الأرقام*\n\nإجمالي الأرقام المسحوبة: *{len(records):,}*\n\n"
             "اختر الفئة:" if records else
