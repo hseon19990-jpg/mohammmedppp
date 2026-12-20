@@ -24,6 +24,30 @@ _FIELD_SPLIT_RE = re.compile(r"[:|,;\t]+")
 ST_OK = "ok"
 ST_FAILED = "failed"
 ST_UNKNOWN = "unknown"
+ST_BLACKLISTED = "blacklisted"  # من فحص سابق فشل فعلياً (ليس شبكة) — لا يُعاد فحصه
+
+IMAP_BAD_EMAILS_DB = DATA_DIR / "imap_bad_emails.json"
+
+
+def _load_bad_emails() -> Dict[str, str]:
+    return load_json(IMAP_BAD_EMAILS_DB)
+
+
+def _mark_bad_email(email: str, reason: str):
+    db = _load_bad_emails()
+    db[normalize_email(email)] = f"{datetime.now(timezone.utc).isoformat()} | {reason[:120]}"
+    save_json(IMAP_BAD_EMAILS_DB, db)
+
+
+def unblacklist_email(email: str) -> bool:
+    """يزيل إيميلاً من قائمة IMAP الفاشلة حتى يُفحص مجدداً. يُرجع True إن كان موجوداً."""
+    db = _load_bad_emails()
+    key = normalize_email(email)
+    if key not in db:
+        return False
+    db.pop(key)
+    save_json(IMAP_BAD_EMAILS_DB, db)
+    return True
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -70,9 +94,14 @@ def _pick_app_password(rest: str) -> str:
     return squashed
 
 
-def parse_imap_audit_input(text: str) -> Tuple[List[Tuple[str, str]], List[str], int]:
-    """Return (entries, bad_lines, duplicate_count). Entries are (email, app_pass)."""
-    entries: List[Tuple[str, str]] = []
+def parse_imap_audit_input(text: str) -> Tuple[List[Tuple[str, str, str]], List[str], int]:
+    """Return (entries, bad_lines, duplicate_count).
+
+    Entries are (email, app_pass, raw_line) — raw_line is the original line
+    exactly as the owner sent it (email + password + TOTP + app password),
+    kept so a "send back the correct ones" export can reproduce it as-is.
+    """
+    entries: List[Tuple[str, str, str]] = []
     bad: List[str] = []
     seen = set()
     duplicates = 0
@@ -97,7 +126,7 @@ def parse_imap_audit_input(text: str) -> Tuple[List[Tuple[str, str]], List[str],
             duplicates += 1
             continue
         seen.add(key)
-        entries.append((email, app_pass))
+        entries.append((email, app_pass, line))
     return entries, bad, duplicates
 
 
@@ -441,6 +470,7 @@ async def imap_check_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• تُقبل الفواصل <code>: | , ;</code> أو مسافة، وكلمة مرور التطبيق بمسافات أو بدونها.\n"
         "• لا يوجد حد لعدد الإيميلات في الدفعة.\n"
         "• يمكنك إرسال ملف <code>.txt</code> مباشرة في أي وقت وسيُفحص تلقائياً دون فتح هذه القائمة.\n"
+        "• أي إيميل يفشل فعلياً (بيانات دخول خاطئة) يُستبعد تلقائياً من كل فحص قادم ولا يُعاد فحصه.\n"
         "• للقوائم الطويلة استخدم ملفاً (الرسالة محدودة بـ 4096 حرفاً).\n\n"
         "سيسجّل البوت الدخول لكل إيميل عبر IMAP، ثم يعرض الفاشلة مع بائعها "
         "والمشرف الذي قبلها، وتقرر أنت: خصم البائع / المشرف / الاثنين / إبقاء.\n\n"
@@ -527,7 +557,7 @@ async def _begin_scan(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
 
 
 async def _run_scan(context: ContextTypes.DEFAULT_TYPE, chat_id: int,
-                    entries: List[Tuple[str, str]], bad: List[str], dups: int, truncated: int):
+                    entries: List[Tuple[str, str, str]], bad: List[str], dups: int, truncated: int):
     try:
         await _run_scan_inner(context, chat_id, entries, bad, dups, truncated)
     except Exception:
@@ -547,9 +577,16 @@ async def _run_scan_inner(context, chat_id, entries, bad, dups, truncated):
     sem = asyncio.Semaphore(IMAP_AUDIT_CONCURRENCY)
     results: List[Optional[dict]] = [None] * total
     state = {"done": 0, "last_edit": 0.0}
+    bad_db = _load_bad_emails()  # إيميلات فشلت فعلياً في فحص سابق — تُستبعد دون إعادة فحص
 
-    async def work(i: int, email: str, app_pass: str):
+    async def work(i: int, email: str, app_pass: str, raw_line: str):
         async with sem:
+            prior = bad_db.get(normalize_email(email))
+            if prior:
+                results[i] = {"email": email, "status": ST_BLACKLISTED,
+                              "reason": f"فشل مسبقاً ومُستبعد ({prior})", "raw": prior, "line": raw_line}
+                state["done"] += 1
+                return
             try:
                 res = await asyncio.wait_for(
                     verify_account_credentials(email=email, app_pass=app_pass), timeout=75)
@@ -560,8 +597,10 @@ async def _run_scan_inner(context, chat_id, entries, bad, dups, truncated):
                 res = {"imap_ok": False, "category": "unknown", "message": "خطأ غير متوقع"}
             imap_rate_mark(email)
             status, reason = classify_audit_result(res)
+            if status == ST_FAILED:
+                _mark_bad_email(email, reason)
             results[i] = {"email": email, "status": status, "reason": reason,
-                          "raw": str(res.get("message", ""))}
+                          "raw": str(res.get("message", "")), "line": raw_line}
             state["done"] += 1
             now = time.monotonic()
             if now - state["last_edit"] > 4 or state["done"] == total:
@@ -571,7 +610,7 @@ async def _run_scan_inner(context, chat_id, entries, bad, dups, truncated):
                 except Exception:
                     pass
 
-    await asyncio.gather(*(work(i, e, p) for i, (e, p) in enumerate(entries)))
+    await asyncio.gather(*(work(i, e, p, raw) for i, (e, p, raw) in enumerate(entries)))
     try:
         await progress.delete()
     except Exception:
@@ -583,7 +622,7 @@ async def _run_scan_inner(context, chat_id, entries, bad, dups, truncated):
     scan_id = secrets.token_hex(4)
     cases: List[dict] = []
     report_rows: List[str] = []
-    counts = {ST_OK: 0, ST_FAILED: 0, ST_UNKNOWN: 0}
+    counts = {ST_OK: 0, ST_FAILED: 0, ST_UNKNOWN: 0, ST_BLACKLISTED: 0}
     failed_not_in_bot: List[str] = []
     failed_already_rejected: List[str] = []
 
@@ -607,7 +646,10 @@ async def _run_scan_inner(context, chat_id, entries, bad, dups, truncated):
             case.update(reason=r["reason"], done=False, chat_id=chat_id, msg_id=None)
             cases.append(case)
 
-    scan = {"id": scan_id, "cases": cases, "chat_id": chat_id,
+    # السطر الأصلي الكامل كما أرسله المالك (إيميل + باسورد + TOTP + app password)
+    # — يُحفظ هنا فقط طوال عمر هذا الفحص (حتى يُستبدل بفحص جديد)، لا في القرص.
+    ok_lines = [r["line"] for r in results if r["status"] == ST_OK]
+    scan = {"id": scan_id, "cases": cases, "chat_id": chat_id, "ok_lines": ok_lines,
             "created": datetime.now(timezone.utc).isoformat()}
     _remember_scan(context, scan)
 
@@ -618,6 +660,9 @@ async def _run_scan_inner(context, chat_id, entries, bad, dups, truncated):
         f"❌ فاشلة: <b>{counts[ST_FAILED]}</b>",
         f"⚠️ غير محسومة (شبكة/مهلة): <b>{counts[ST_UNKNOWN]}</b>",
     ]
+    if counts[ST_BLACKLISTED]:
+        summary.append(
+            f"🚫 مُستبعدة (فشلت في فحص سابق ولم تُفحص مجدداً): <b>{counts[ST_BLACKLISTED]}</b>")
     if dups:
         summary.append(f"♻️ مكررة تم تجاهلها: {dups}")
     if bad:
@@ -635,8 +680,12 @@ async def _run_scan_inner(context, chat_id, entries, bad, dups, truncated):
     if cases:
         summary.append(f"\n👇 <b>{len(cases)}</b> حساب فاشل لدى أعضاء — قرّر لكل واحد، أو استخدم الأزرار أدناه.")
     markup_rows = []
+    if ok_lines:
+        markup_rows.append(
+            [InlineKeyboardButton(f"📤 إرسال الإيميلات الصحيحة ({len(ok_lines)})",
+                                  callback_data=f"imapx:OK:{scan_id}")])
     if cases:
-        markup_rows = [
+        markup_rows += [
             [InlineKeyboardButton("💸 خصم كل البائعين الفاشلين", callback_data=f"imapx:ALLs:{scan_id}")],
             [InlineKeyboardButton("💸🛡 خصم البائعين + المشرفين", callback_data=f"imapx:ALLb:{scan_id}")],
             [InlineKeyboardButton("✋ إبقاء الكل", callback_data=f"imapx:ALLk:{scan_id}")],
@@ -712,6 +761,20 @@ async def imap_check_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     scan = _scans(context).get(scan_id)
     if scan is None:
         await _alert(query, "⌛ انتهت صلاحية هذا الفحص (أُعيد تشغيل البوت). أعد الفحص من جديد.")
+        return
+
+    if action == "OK":
+        ok_lines = scan.get("ok_lines") or []
+        if not ok_lines:
+            await _alert(query, "ℹ️ لا توجد إيميلات ناجحة في هذا الفحص.")
+            return
+        await query.answer()
+        buf = io.BytesIO("\n".join(ok_lines).encode("utf-8"))
+        buf.name = f"imap_ok_{scan_id}.txt"
+        await context.bot.send_document(
+            query.message.chat_id, buf,
+            caption=(f"✅ نفس الملف الذي أرسلته، بعد حذف الإيميلات التي فشلت — "
+                     f"{len(ok_lines)} سطر ناجح.\n⚠️ يحتوي كلمات المرور كما أرسلتها، فاحذفه بعد الاستخدام."))
         return
 
     # ── per-account ──
