@@ -11,9 +11,9 @@ from telegram_bot.core import *
 
 
 IMAP_AUDIT_MODE = "imap_check_wait"
-IMAP_AUDIT_MAX_EMAILS = 300
+IMAP_AUDIT_MAX_EMAILS = 0          # 0 = بلا حد لعدد الإيميلات في الدفعة
 IMAP_AUDIT_CONCURRENCY = 4
-IMAP_AUDIT_MAX_FILE_BYTES = 2 * 1024 * 1024
+IMAP_AUDIT_MAX_FILE_BYTES = 20 * 1024 * 1024   # سقف تنزيل الملفات في تيليجرام للبوتات
 IMAP_AUDIT_MAX_CARDS = 60
 IMAP_AUDIT_KEEP_SCANS = 5
 
@@ -39,6 +39,21 @@ def _pick_app_password(rest: str) -> str:
     fields = [f.strip() for f in _FIELD_SPLIT_RE.split(rest) if f.strip()]
     if not fields:
         return ""
+    # صيغة الاستخراج: email password TOTP app_password. كلمة مرور التطبيق 16 حرفاً
+    # صغيراً (بمسافات أو بدونها) فنفضّلها أينما وقعت، ثم نرجع لقاعدة "آخر حقل".
+    if len(fields) > 1 or len(rest.split()) > 1:
+        for f in reversed(fields):
+            sq = re.sub(r"\s+", "", f)
+            if re.fullmatch(r"[a-z]{16}", sq):
+                return sq
+        toks = rest.split()
+        for i in range(len(toks) - 4, -1, -1):
+            grp = toks[i:i + 4]
+            if all(re.fullmatch(r"[a-z]{4}", g) for g in grp):
+                return "".join(grp)
+        for tok in reversed(toks):
+            if re.fullmatch(r"[a-z]{16}", tok):
+                return tok
     candidate = fields[-1]
     squashed = re.sub(r"\s+", "", candidate)
     if len(squashed) == 16:
@@ -424,7 +439,8 @@ async def imap_check_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "سطر لكل حساب بالشكل:\n\n"
         "<code>email@gmail.com:abcdefghijklmnop</code>\n\n"
         "• تُقبل الفواصل <code>: | , ;</code> أو مسافة، وكلمة مرور التطبيق بمسافات أو بدونها.\n"
-        f"• الحد الأقصى <b>{IMAP_AUDIT_MAX_EMAILS}</b> إيميل في الدفعة.\n"
+        "• لا يوجد حد لعدد الإيميلات في الدفعة.\n"
+        "• يمكنك إرسال ملف <code>.txt</code> مباشرة في أي وقت وسيُفحص تلقائياً دون فتح هذه القائمة.\n"
         "• للقوائم الطويلة استخدم ملفاً (الرسالة محدودة بـ 4096 حرفاً).\n\n"
         "سيسجّل البوت الدخول لكل إيميل عبر IMAP، ثم يعرض الفاشلة مع بائعها "
         "والمشرف الذي قبلها، وتقرر أنت: خصم البائع / المشرف / الاثنين / إبقاء.\n\n"
@@ -455,11 +471,19 @@ async def handle_imap_document(update: Update, context: ContextTypes.DEFAULT_TYP
     from telegram_bot.email_lookup import handle_check_email_document
     if await handle_check_email_document(update, context):
         return
-    if update.effective_user.id != OWNER_ID or context.user_data.get("mode") != IMAP_AUDIT_MODE:
+    if update.effective_user.id != OWNER_ID:
         return
     doc = update.message.document
+    in_menu = context.user_data.get("mode") == IMAP_AUDIT_MODE
+    name = (doc.file_name or "").lower()
+    is_text_file = name.endswith((".txt", ".csv", ".tsv", ".log")) or (doc.mime_type or "").startswith("text/")
+    if not in_menu:
+        # فحص تلقائي: ملف نصي من المالك وهو ليس في خطوة/وضع آخر
+        busy = context.user_data.get("mode") or context.user_data.get("step")
+        if busy or not is_text_file:
+            return
     if doc.file_size and doc.file_size > IMAP_AUDIT_MAX_FILE_BYTES:
-        await update.message.reply_text("⚠️ الملف أكبر من 2MB. قسّمه إلى ملفات أصغر.")
+        await update.message.reply_text("⚠️ الملف أكبر من 20MB. قسّمه إلى ملفات أصغر.")
         return
     try:
         tg_file = await doc.get_file()
@@ -468,11 +492,13 @@ async def handle_imap_document(update: Update, context: ContextTypes.DEFAULT_TYP
         logger.exception("IMAP audit: could not download file")
         await update.message.reply_text("⚠️ تعذّر تنزيل الملف. أعد إرساله.")
         return
-    await _begin_scan(update, context, _decode_bytes(data))
+    await _begin_scan(update, context, _decode_bytes(data), auto=not in_menu)
 
 
-async def _begin_scan(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str):
+async def _begin_scan(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, auto: bool = False):
     entries, bad, dups = parse_imap_audit_input(text)
+    if auto and not entries:
+        return  # ملف نصي عادي ليس قائمة email:app_password — لا نتدخل
     try:  # the message holds app passwords: don't leave it in the chat
         await update.message.delete()
     except Exception:
@@ -490,7 +516,7 @@ async def _begin_scan(update: Update, context: ContextTypes.DEFAULT_TYPE, text: 
                                        reply_markup=back)
         return
     truncated = 0
-    if len(entries) > IMAP_AUDIT_MAX_EMAILS:
+    if IMAP_AUDIT_MAX_EMAILS and len(entries) > IMAP_AUDIT_MAX_EMAILS:
         truncated = len(entries) - IMAP_AUDIT_MAX_EMAILS
         entries = entries[:IMAP_AUDIT_MAX_EMAILS]
     context.user_data.pop("mode", None)
