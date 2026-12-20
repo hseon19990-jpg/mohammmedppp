@@ -286,7 +286,10 @@ def _extract_all_session_candidates(raw_bytes: bytes, fname: str = ""):
                 pass
         for line in raw_text.splitlines():
             candidate = line.strip()
-            if candidate and len(candidate) > 100 and not candidate.startswith("{") and not candidate.startswith("["):
+            # سطر فيه "@" هو بيانات إيميل (مثل فحص IMAP: email:pass:totp:app_pass)
+            # وليس جلسة تيليجرام أبداً — Telethon/Pyrogram لا تحتوي "@" في ترميزها.
+            if (candidate and len(candidate) > 100 and "@" not in candidate
+                    and not candidate.startswith("{") and not candidate.startswith("[")):
                 _add(candidate, "TXT/StringSession")
 
     if not results:
@@ -304,7 +307,8 @@ def _is_text_session_candidate(text: str) -> bool:
     if text.startswith("{") or text.startswith("["):
         return _parse_json_session(text) is not None
     return len(text.splitlines()) >= 1 and any(
-        len(line.strip()) > 100 and " " not in line.strip() for line in text.splitlines()
+        len(line.strip()) > 100 and " " not in line.strip() and "@" not in line
+        for line in text.splitlines()
     )
 
 
