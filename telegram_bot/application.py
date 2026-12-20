@@ -1137,6 +1137,8 @@ async def backup_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ==================== MAIN ====================
 async def initialize_application(application: Application):
+    from telegram_bot.partner_api import start_partner_api
+    await start_partner_api()
     application.job_queue.run_repeating(_watchdog_job, interval=60, first=60)
     await restore_leave_checks(application)
     try:
