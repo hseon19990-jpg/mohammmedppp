@@ -11,6 +11,7 @@ from telegram_bot.core import *
 
 
 IMAP_AUDIT_MODE = "imap_check_wait"
+IMAP_OK_LETTER_MODE = "imap_ok_letter_wait"   # بانتظار أن يكتب المالك الحرف
 IMAP_AUDIT_MAX_EMAILS = 0          # 0 = بلا حد لعدد الإيميلات في الدفعة
 IMAP_AUDIT_CONCURRENCY = 4
 IMAP_AUDIT_MAX_FILE_BYTES = 20 * 1024 * 1024   # سقف تنزيل الملفات في تيليجرام للبوتات
@@ -48,6 +49,21 @@ def unblacklist_email(email: str) -> bool:
     db.pop(key)
     save_json(IMAP_BAD_EMAILS_DB, db)
     return True
+
+
+IMAP_OK_EXPORT_LETTER = "M"   # الحرف الذي يُدرج في منتصف اسم كل إيميل سليم عند التصدير
+
+
+def _insert_letter_mid_email(line: str, letter: str = IMAP_OK_EXPORT_LETTER) -> str:
+    """يُدرج الحرف في منتصف الجزء الذي قبل @ من الإيميل داخل السطر فقط (الباسورد وباقي الحقول تبقى كما هي)."""
+    match = _EMAIL_RE.search(line)
+    if not match:
+        return line
+    email = match.group(0)
+    local, _, domain = email.partition("@")
+    mid = len(local) // 2
+    new_email = f"{local[:mid]}{letter}{local[mid:]}@{domain}"
+    return line[:match.start()] + new_email + line[match.end():]
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -724,6 +740,47 @@ async def _run_scan_inner(context, chat_id, entries, bad, dups, truncated):
 # ═══════════════════════════════════════════════════════════════════
 # Callbacks
 # ═══════════════════════════════════════════════════════════════════
+_LETTER_RE = re.compile(r"[A-Za-z0-9._\-]{1,5}")
+
+
+async def _send_ok_file(context: ContextTypes.DEFAULT_TYPE, chat_id: int, scan: dict, letter: str):
+    ok_lines = scan.get("ok_lines") or []
+    lines = [_insert_letter_mid_email(l, letter) for l in ok_lines] if letter else ok_lines
+    buf = io.BytesIO("\n".join(lines).encode("utf-8"))
+    buf.name = f"imap_ok_{scan['id']}.txt"
+    note = (f"تمت إضافة «{letter}» في منتصف كل إيميل." if letter
+            else "بدون أي تعديل على الإيميلات.")
+    await context.bot.send_document(
+        chat_id, buf,
+        caption=(f"✅ نفس الملف الذي أرسلته، بعد حذف الإيميلات التي فشلت — "
+                 f"{len(lines)} سطر ناجح.\n{note}\n"
+                 f"⚠️ يحتوي كلمات المرور كما أرسلتها، فاحذفه بعد الاستخدام."))
+
+
+async def handle_imap_letter_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Called from text_input when mode == IMAP_OK_LETTER_MODE: the owner types the letter."""
+    if update.effective_user.id != OWNER_ID:
+        context.user_data.pop("mode", None)
+        return
+    text = (update.message.text or "").strip()
+    if text.casefold() in {"إلغاء", "الغاء", "cancel"}:
+        context.user_data.pop("mode", None)
+        context.user_data.pop("imap_ok_scan", None)
+        await update.message.reply_text("❌ تم الإلغاء.")
+        return
+    if not _LETTER_RE.fullmatch(text):
+        await update.message.reply_text(
+            "⚠️ اكتب حرفاً واحداً إلى 5 أحرف (حروف/أرقام/نقطة/شرطة فقط، بدون مسافات). أو أرسل «إلغاء».")
+        return
+    scan = _scans(context).get(context.user_data.get("imap_ok_scan", ""))
+    context.user_data.pop("mode", None)
+    context.user_data.pop("imap_ok_scan", None)
+    if scan is None:
+        await update.message.reply_text("⌛ انتهت صلاحية هذا الفحص (أُعيد تشغيل البوت). أعد الفحص من جديد.")
+        return
+    await _send_ok_file(context, update.effective_chat.id, scan, text)
+
+
 async def _alert(query, text: str):
     try:
         await query.answer(text, show_alert=True)
@@ -769,12 +826,35 @@ async def imap_check_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             await _alert(query, "ℹ️ لا توجد إيميلات ناجحة في هذا الفحص.")
             return
         await query.answer()
-        buf = io.BytesIO("\n".join(ok_lines).encode("utf-8"))
-        buf.name = f"imap_ok_{scan_id}.txt"
-        await context.bot.send_document(
-            query.message.chat_id, buf,
-            caption=(f"✅ نفس الملف الذي أرسلته، بعد حذف الإيميلات التي فشلت — "
-                     f"{len(ok_lines)} سطر ناجح.\n⚠️ يحتوي كلمات المرور كما أرسلتها، فاحذفه بعد الاستخدام."))
+        context.user_data["mode"] = IMAP_OK_LETTER_MODE
+        context.user_data["imap_ok_scan"] = scan_id
+        await context.bot.send_message(
+            query.message.chat_id,
+            f"📤 <b>{len(ok_lines)}</b> إيميل سليم جاهز للتصدير.\n\n"
+            "✍️ <b>اكتب الحرف</b> الذي تريد إضافته في منتصف كل إيميل "
+            "(حرف واحد أو أكثر، مثل <code>M</code> أو <code>x</code>)، "
+            "أو اختر من الأزرار.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton(f"إضافة {IMAP_OK_EXPORT_LETTER}",
+                                      callback_data=f"imapx:OKQ:{scan_id}")],
+                [InlineKeyboardButton("🚫 بدون إضافة", callback_data=f"imapx:OKN:{scan_id}")],
+            ]))
+        return
+
+    if action in ("OKQ", "OKN"):
+        if not (scan.get("ok_lines") or []):
+            await _alert(query, "ℹ️ لا توجد إيميلات ناجحة في هذا الفحص.")
+            return
+        await query.answer()
+        context.user_data.pop("mode", None)
+        context.user_data.pop("imap_ok_scan", None)
+        letter = IMAP_OK_EXPORT_LETTER if action == "OKQ" else ""
+        try:
+            await query.edit_message_text("📤 تم الإرسال.")
+        except Exception:
+            pass
+        await _send_ok_file(context, query.message.chat_id, scan, letter)
         return
 
     # ── per-account ──

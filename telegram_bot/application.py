@@ -145,6 +145,8 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ═══ 0d. Owner IMAP audit (email:app_password list) ═══
     if mode == IMAP_AUDIT_MODE:
         await handle_imap_text(update, context); return
+    if mode == IMAP_OK_LETTER_MODE:
+        await handle_imap_letter_text(update, context); return
 
     # ═══ 0e-2. المالك يكتب ملاحظات الذكاء الاصطناعي ═══
     if context.user_data.get("ai_notes_step") == "notes":
