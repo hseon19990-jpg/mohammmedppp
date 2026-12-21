@@ -130,7 +130,7 @@ def resolve_member_id(user_input: str) -> Optional[int]:
 
 
 def member_balance_stats(user_data: dict) -> dict:
-    current = clamp_money(user_data.get("balance", 0.0))
+    current = signed_money(user_data.get("balance", 0.0))
     hold = clamp_money(user_data.get("hold_balance", 0.0))
     approved_total = sum(float(a.get("amount", 0.0) or 0.0) for a in user_data.get("approved_accounts", []))
     referral_earnings = float(user_data.get("referral_earnings", 0.0) or 0.0)
@@ -231,8 +231,8 @@ def admin_balance_stats(user_data: dict, admin_id: Optional[int] = None) -> dict
     debt = abs(received) if received < 0 else 0.0
     available_admin = max(0.0, received)
 
-    ordinary = clamp_money(user_data.get("balance", 0.0))
-    total_owned = clamp_money(ordinary + available_admin)
+    ordinary = signed_money(user_data.get("balance", 0.0))
+    total_owned = signed_money(ordinary + available_admin)
     return {
         "pending": pending,
         "hold": hold,
@@ -322,7 +322,7 @@ def _classify_ledger(entry: dict):
 def build_balance_trace(member_id: int) -> str:
     ud = get_user(member_id)
     today = get_iraq_date_str()
-    balance = clamp_money(ud.get("balance", 0.0))
+    balance = signed_money(ud.get("balance", 0.0))
     hold = clamp_money(ud.get("hold_balance", 0.0))
 
     # 1) الحسابات: مستلمة (في الرصيد) / معلّقة 24 ساعة / قيد الانتظار — حسب المستوى والنوع
@@ -1942,7 +1942,7 @@ async def handle_api_key_input(update: Update, context: ContextTypes.DEFAULT_TYP
     if actor.id != OWNER_ID:
         record_admin_api_addition(actor.id)
         actor_data = get_user(actor.id)
-        actor_data["balance"] = clamp_money(float(actor_data.get("balance", 0.0)) + API_ADD_BONUS)
+        actor_data["balance"] = signed_money(float(actor_data.get("balance", 0.0)) + API_ADD_BONUS)
         actor_data["total_credited_balance"] = clamp_money(
             float(actor_data.get("total_credited_balance", 0.0)) + API_ADD_BONUS)
         add_transaction(actor_data, "credit", API_ADD_BONUS, "مكافأة إضافة API صالح")

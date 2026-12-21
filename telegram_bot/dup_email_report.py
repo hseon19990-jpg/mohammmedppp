@@ -4,7 +4,7 @@
 إيميلين مختلفين، بينما جوجل يعتبرهما حساباً واحداً. فكان العضو يبيع نفس الحساب
 عدة مرات بكتابات مختلفة ويقبضها كلها.
 
-هذا التقرير للقراءة فقط: لا يخصم ولا يعدّل شيئاً. يجمع الحسابات المقبولة حالياً
+التقرير نفسه للقراءة فقط؛ الخصم من زر مستقل بعد التأكيد. يجمع الحسابات المقبولة حالياً
 بحسب مفتاح جوجل الموحّد، ويعتبر الأقدم قبولاً هو الأصل (دفعة مشروعة)،
 وكل ما بعده في نفس المجموعة تكرار = خسارة.
 """
@@ -217,6 +217,90 @@ def build_files(report: dict) -> List[Tuple[str, io.BytesIO]]:
     ]
 
 
+def dot_duplicates(users: Dict[int, dict]) -> Dict[int, list]:
+    """{uid: [سجلات]} لكل بيع مكرر كُتب بشكل مختلف عن الأصل (الأقدم) ولم يُخصم بعد.
+    المعلّق (لم تنتهِ مدة الحجز) يُترك حتى ينزل في الرصيد، كي لا يُخصم مرتين لو رُفض."""
+    groups: Dict[str, list] = {}
+    for uid, data in users.items():
+        for rec in data.get("approved_accounts", []) or []:
+            key = normalize_email(rec.get("email"))
+            if key and not rec.get("rejected_at_24h"):
+                groups.setdefault(key, []).append((_parse_ts(rec) or _MAX_TS, uid, rec))
+    result: Dict[int, list] = {}
+    for items in groups.values():
+        items.sort(key=lambda x: (x[0], x[1]))
+        original = clean_email(items[0][2].get("email"))
+        for _, uid, rec in items[1:]:
+            held = rec.get("approved_with_leave") and not rec.get("leave_confirmed")
+            if clean_email(rec.get("email")) != original and not rec.get("dup_deducted") and not held:
+                result.setdefault(uid, []).append(rec)
+    return result
+
+
+def _load_all() -> Dict[int, dict]:
+    return {int(u): decrypt_user_data(e) for u, e in load_json(USERS_DB).items() if str(u).isdigit()}
+
+
+def apply_dup_deduction(only_uid: Optional[int] = None) -> list:
+    """يخصم مبلغ كل بيع مكرر (الرصيد قد يصبح سالباً) ويعلّمه كي لا يُخصم مرة ثانية."""
+    done = []
+    for uid, records in dot_duplicates(_load_all()).items():
+        if only_uid is not None and uid != only_uid:
+            continue
+        emails = {clean_email(r.get("email")) for r in records}
+        user_data = get_user(uid)
+        total = 0
+        for rec in user_data.get("approved_accounts", []):
+            email = clean_email(dec(rec.get("email", "")))
+            if email not in emails or rec.get("dup_deducted"):
+                continue
+            cents = money_to_cents(rec.get("amount", 0.0))
+            rec["dup_deducted"] = True
+            total += cents
+            add_transaction(user_data, "debit", cents / 100, "Duplicate Gmail (dots) deduction", email)
+            emails.discard(email)
+        user_data["balance"] = signed_money(float(user_data.get("balance", 0.0)) - total / 100)
+        save_user(uid, user_data)
+        done.append((uid, total, user_data["balance"]))
+    return done
+
+
+async def dup_deduct(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """dup_deduct_ask = شاشة تأكيد، dup_deduct:all أو dup_deduct:<uid> = تنفيذ."""
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    await query.answer()
+    back = ("🔙 التقرير", "dup_loss_report")
+    if query.data == "dup_deduct_ask":
+        found = dot_duplicates(_load_all())
+        rows = sorted(((uid, len(r), sum(money_to_cents(x.get("amount", 0.0)) for x in r))
+                       for uid, r in found.items()), key=lambda x: -x[2])
+        if not rows:
+            await _safe_edit(query, "✅ لا يوجد مكرر جاهز للخصم.", reply_markup=kb_vertical([back]))
+            return
+        lines = ["➖ <b>خصم الإيميلات المكررة بالنقطة</b>", ""]
+        lines += [f"<code>{u}</code> — {n} مكرر — ${c / 100:.2f}" for u, n, c in rows[:30]]
+        lines += ["", f"الإجمالي: <b>${sum(r[2] for r in rows) / 100:.2f}</b> من {len(rows)} عضو",
+                  "⚠️ الرصيد قد يصبح سالباً."]
+        buttons = [(f"➖ {u} (${c / 100:.2f})", f"dup_deduct:{u}") for u, n, c in rows[:15]]
+        buttons += [("✅ خصم من الجميع", "dup_deduct:all"), back]
+        await _safe_edit(query, "\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=kb_vertical(buttons))
+        return
+    target = query.data.split(":", 1)[1]
+    done = apply_dup_deduction(None if target == "all" else int(target))
+    for uid, cents, balance in done:
+        try:
+            await context.bot.send_message(
+                uid, f"➖ تم خصم ${cents / 100:.2f} لبيع نفس الإيميل أكثر من مرة بتغيير النقطة.\n"
+                     f"💰 رصيدك الآن: ${balance:.2f}")
+        except Exception:
+            pass
+    await _safe_edit(query, f"✅ تم الخصم من {len(done)} عضو — ${sum(d[1] for d in done) / 100:.2f}",
+                     reply_markup=kb_vertical([back]))
+
+
 def _compute() -> dict:
     raw = load_json(USERS_DB)
     return analyze_duplicates({uid: decrypt_user_data(enc) for uid, enc in raw.items()})
@@ -235,7 +319,7 @@ async def dup_loss_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("⚠️ تعذّر إنشاء التقرير. راجع سجل البوت.",
                                       reply_markup=kb_single("🔙 لوحة المالك", "owner_panel"))
         return
-    keyboard = kb_vertical([("🔄 تحديث", "dup_loss_report"), ("🔙 لوحة المالك", "owner_panel")])
+    keyboard = kb_vertical([("➖ خصم المكرر بالنقطة", "dup_deduct_ask"), ("🔄 تحديث", "dup_loss_report"), ("🔙 لوحة المالك", "owner_panel")])
     await _safe_edit(query, format_report(report), parse_mode=ParseMode.HTML, reply_markup=keyboard)
     if report["dup_count"]:
         for filename, payload in build_files(report):

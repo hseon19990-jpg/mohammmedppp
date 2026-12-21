@@ -1693,7 +1693,8 @@ async def finalize_approved_rejection(update: Update, context: ContextTypes.DEFA
         user_data["hold_balance"] = clamp_money(float(user_data.get("hold_balance", 0.0)) - amount)
         add_transaction(user_data, "approved_rejection", amount, "Rejected approved account, canceled hold", email)
     elif was_released:
-        user_data["balance"] = clamp_money(float(user_data.get("balance", 0.0)) - amount)
+        have = float(user_data.get("balance", 0.0))
+        user_data["balance"] = signed_money(have - min(max(have, 0.0), amount))
         user_data["spent_balance"] = clamp_money(float(user_data.get("spent_balance", 0.0)) + amount)
         add_transaction(user_data, "debit", amount, "Rejected approved account, refunded", email)
     save_user(target_uid, user_data)
@@ -1899,7 +1900,7 @@ async def handle_give_points_input(update: Update, context: ContextTypes.DEFAULT
             await update.message.reply_text(t(uid, "msg_error"))
             return
         user_data = get_user(target_uid)
-        user_data["balance"] = clamp_money(float(user_data.get("balance", 0.0)) + amount)
+        user_data["balance"] = signed_money(float(user_data.get("balance", 0.0)) + amount)
         user_data["total_credited_balance"] = clamp_money(float(user_data.get("total_credited_balance", 0.0)) + amount)
         rejected_list = user_data.get("rejected_requests", [])
         email = rejected_list[index].get("email", "") if index < len(rejected_list) else ""
@@ -1994,7 +1995,7 @@ async def handle_points_by_id_input(update: Update, context: ContextTypes.DEFAUL
     step = context.user_data.get("step")
     if step == "give_points_by_id_input":
         user_data = get_user(target_user_id)
-        user_data["balance"] = clamp_money(float(user_data.get("balance", 0.0)) + amount)
+        user_data["balance"] = signed_money(float(user_data.get("balance", 0.0)) + amount)
         user_data["total_credited_balance"] = clamp_money(float(user_data.get("total_credited_balance", 0.0)) + amount)
         add_transaction(user_data, "credit", amount, "Granted by owner")
         save_user(target_user_id, user_data)
@@ -2825,9 +2826,9 @@ async def cleanup_recovery_run(update: Update, context: ContextTypes.DEFAULT_TYP
 
                 # 2) خصم العضو
                 if released:
-                    bal = clamp_money(data.get("balance", 0.0))
-                    ded = min(bal, amount)
-                    data["balance"] = clamp_money(bal - ded)
+                    bal = signed_money(data.get("balance", 0.0))
+                    ded = min(max(bal, 0.0), amount)
+                    data["balance"] = signed_money(bal - ded)
                     data["spent_balance"] = clamp_money(float(data.get("spent_balance", 0.0)) + ded)
                     add_transaction(data, "debit", ded, "Cancelled recovery-email account, refunded", email)
                     member_total += ded

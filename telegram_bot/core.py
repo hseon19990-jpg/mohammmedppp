@@ -95,6 +95,14 @@ def clamp_money(value: Any) -> float:
         return 0.0
 
 
+def signed_money(value: Any) -> float:
+    """مثل clamp_money لكنه يحفظ السالب (رصيد العضو قد يصبح ديناً بعد خصم المكرر)."""
+    try:
+        return round(float(value or 0.0), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def spendable_balance_cents(user_data: dict) -> int:
     return (
         money_to_cents(user_data.get("balance", 0))
@@ -107,7 +115,7 @@ def debit_spendable_balance(user_data: dict, amount_cents: int) -> bool:
         return False
     regular_cents = money_to_cents(user_data.get("balance", 0))
     admin_cents = money_to_cents(user_data.get("admin_received_balance", 0))
-    regular_debit = min(regular_cents, amount_cents)
+    regular_debit = min(max(regular_cents, 0), amount_cents)
     admin_debit = amount_cents - regular_debit
     user_data["balance"] = cents_to_money(regular_cents - regular_debit)
     user_data["admin_received_balance"] = cents_to_money(admin_cents - admin_debit)
@@ -875,7 +883,7 @@ async def process_daily_gift_after_approval(context: ContextTypes.DEFAULT_TYPE, 
         progress["count"] = int(progress.get("count", 0)) + 1
         awarded = False
         if progress["count"] >= gift["emails_required"]:
-            user_data["balance"] = clamp_money(float(user_data.get("balance", 0.0)) + gift["reward"])
+            user_data["balance"] = signed_money(float(user_data.get("balance", 0.0)) + gift["reward"])
             user_data["total_credited_balance"] = clamp_money(
                 float(user_data.get("total_credited_balance", 0.0)) + gift["reward"])
             add_transaction(user_data, "credit", gift["reward"],
@@ -1198,7 +1206,7 @@ def _build_user(raw_user: dict) -> dict:
     raw = copy.deepcopy(raw_user or {})
     merged = {**copy.deepcopy(DEFAULT_USER_FIELDS), **raw}
     # حقول لا يمكن أن تكون سالبة
-    merged["balance"] = clamp_money(merged.get("balance"))
+    merged["balance"] = signed_money(merged.get("balance"))
     merged["pending_balance"] = clamp_money(merged.get("pending_balance"))
     merged["hold_balance"] = clamp_money(merged.get("hold_balance"))
     merged["total_credited_balance"] = clamp_money(merged.get("total_credited_balance"))
@@ -1343,12 +1351,12 @@ def _journal_vanished(user_id: int, before: Optional[dict], after: dict):
 
 def save_user(user_id: int, user_data: dict):
     users = load_json(USERS_DB)
-    for field_name in ("balance", "pending_balance", "hold_balance",
+    for field_name in ("pending_balance", "hold_balance",
                        "total_credited_balance", "spent_balance", "referral_earnings"):
         if field_name in user_data:
             user_data[field_name] = clamp_money(user_data[field_name])
     # NEW: admin fields can be negative
-    for field_name in ("admin_pending_balance", "admin_received_balance"):
+    for field_name in ("balance", "admin_pending_balance", "admin_received_balance"):
         if field_name in user_data:
             try:
                 user_data[field_name] = round(float(user_data[field_name] or 0), 2)
@@ -1365,7 +1373,7 @@ def save_user(user_id: int, user_data: dict):
             logger.warning("save_user: concurrent change detected for user %s - merged instead of overwriting", user_id)
             user_data.clear()
             user_data.update(merged)
-            for field_name in ("balance", "pending_balance", "hold_balance",
+            for field_name in ("pending_balance", "hold_balance",
                                "total_credited_balance", "spent_balance", "referral_earnings"):
                 if field_name in user_data:
                     user_data[field_name] = clamp_money(user_data[field_name])
@@ -2447,6 +2455,18 @@ def get_active_account_status(email: str) -> Optional[str]:
     return None
 
 
+def is_email_taken_by_other(email: str, user_id: int) -> bool:
+    key = normalize_email(email)
+    for uid, data in load_json(USERS_DB).items():
+        if str(uid) == str(user_id):
+            continue
+        for name in ("approved_accounts", "pending_requests"):
+            for rec in data.get(name, []) or []:
+                if not rec.get("rejected_at_24h") and normalize_email(dec(rec.get("email", ""))) == key:
+                    return True
+    return False
+
+
 def has_active_app_password(password: str) -> bool:
     cleaned_password = str(password or "").replace(" ", "").upper()
     if not cleaned_password:
@@ -3126,7 +3146,7 @@ async def check_contest_award(context: ContextTypes.DEFAULT_TYPE, uid: int):
         tier_winners_count = sum(1 for w in winners if int(w.get("tier_index", -1)) == tier_index)
         if tier_winners_count >= max_winners:
             continue
-        user_data["balance"] = clamp_money(float(user_data.get("balance", 0.0)) + tier_reward)
+        user_data["balance"] = signed_money(float(user_data.get("balance", 0.0)) + tier_reward)
         user_data["total_credited_balance"] = clamp_money(float(user_data.get("total_credited_balance", 0.0) or 0.0) + tier_reward)
         add_transaction(user_data, "credit", tier_reward, f"جائزة المسابقة (هدف {tier_emails} إيميل)", "")
         winners.append({"user_id": uid, "tier_index": tier_index, "tier_emails": tier_emails,

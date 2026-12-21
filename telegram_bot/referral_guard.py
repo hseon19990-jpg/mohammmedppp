@@ -1276,7 +1276,7 @@ async def rg_refund_do(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         from telegram_bot.tasks import TASK_STAR_CENTS
         user = get_user(uid)
         available = money_to_cents(user.get("balance", 0))
-        taken = min(available, int(stars) * TASK_STAR_CENTS)
+        taken = min(max(available, 0), int(stars) * TASK_STAR_CENTS)
         user["balance"] = cents_to_money(available - taken)
         if taken > 0:
             add_transaction(user, "debit", taken / 100, f"Stars refunded by owner ({stars} stars)")

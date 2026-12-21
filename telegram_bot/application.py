@@ -602,6 +602,8 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await sales_during_contest_view(update, context)
     elif data == "member_audit_start":
         await member_audit_start(update, context)
+    elif data == "dup_deduct_ask" or data.startswith("dup_deduct:"):
+        await dup_deduct(update, context)
     elif data == "dup_loss_report":
         await dup_loss_report(update, context)
     elif data.startswith("member_audit_run:"):

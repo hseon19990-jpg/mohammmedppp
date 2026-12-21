@@ -64,7 +64,7 @@ def _apply_credit(user_data: dict, cents: int, note: str):
     if cents <= 0:
         return
     amount = cents / 100
-    user_data["balance"] = clamp_money(float(user_data.get("balance", 0.0) or 0.0) + amount)
+    user_data["balance"] = signed_money(float(user_data.get("balance", 0.0) or 0.0) + amount)
     user_data["total_credited_balance"] = clamp_money(
         float(user_data.get("total_credited_balance", 0.0) or 0.0) + amount)
     add_transaction(user_data, "credit", amount, note)
@@ -537,7 +537,7 @@ def debit_task_milli(user_id: int, milli: int, note: str) -> int:
     cents, remainder = divmod(total, 10)          # cents ≤ 0
     available = money_to_cents(user_data.get("balance", 0))
     if cents < 0 and available + cents < 0:
-        cents = -available
+        cents = -max(available, 0)
     user_data["task_milli"] = remainder
     user_data["balance"] = cents_to_money(available + cents)
     if cents < 0:

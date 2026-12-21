@@ -714,7 +714,7 @@ async def add_account_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         active_status = get_active_account_status(email)
-        if active_status == "approved":
+        if active_status == "approved" or is_email_taken_by_other(email, uid):
             await update.message.reply_text(
                 t(uid, "add_email_approved"),
                 reply_markup=kb_single(t(uid, "main_menu"), "main_menu"))
@@ -858,6 +858,11 @@ async def add_account_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
                        message=tg_html_escape(verify_result['message'])),
                 parse_mode=ParseMode.HTML,
                 reply_markup=kb_single(t(uid, "btn_cancel"), "cancel"))
+            return
+        if is_email_taken_by_other(session.email, uid) or get_active_account_status(session.email) == "approved":
+            SESSIONS.pop(uid, None); save_sessions()
+            await context.bot.send_message(chat_id=uid, text=t(uid, "add_email_approved"),
+                                           reply_markup=kb_single(t(uid, "main_menu"), "main_menu"))
             return
         user_data = get_user(uid)   # إعادة قراءة بعد انتظار فحص IMAP
         pending = [r for r in user_data.get("pending_requests", [])
@@ -1013,6 +1018,11 @@ async def old_email_finish(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.HTML, reply_markup=retry_markup)
         return
 
+    if is_email_taken_by_other(session.email, uid) or get_active_account_status(session.email) == "approved":
+        SESSIONS.pop(uid, None); save_sessions()
+        await context.bot.send_message(chat_id=uid, text=t(uid, "add_email_approved"),
+                                       reply_markup=kb_single(t(uid, "main_menu"), "main_menu"))
+        return
     prices = get_tier_prices("old")
     amount = prices["tier_2"] if has_totp else prices["tier_1"]
     steps = 3 if has_totp else 2
@@ -1911,7 +1921,7 @@ async def check_leave_status(context: ContextTypes.DEFAULT_TYPE):
         return
 
     user_data["hold_balance"] = clamp_money(float(user_data.get("hold_balance", 0.0)) - price)
-    user_data["balance"] = clamp_money(float(user_data.get("balance", 0.0)) + price)
+    user_data["balance"] = signed_money(float(user_data.get("balance", 0.0)) + price)
     account["leave_confirmed"] = True
     account["auto_confirmed"] = True
     account["confirmed_at"] = datetime.now(timezone.utc).isoformat()

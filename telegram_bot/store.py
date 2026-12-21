@@ -2136,7 +2136,7 @@ async def _deliver_rank(context: ContextTypes.DEFAULT_TYPE, rank: int) -> bool:
     save_ref_contest(contest)  # نسجّل أولاً لمنع التسليم المزدوج
     if money > 0:
         user = get_user(winner["user_id"])
-        user["balance"] = clamp_money(float(user.get("balance", 0.0)) + money)
+        user["balance"] = signed_money(float(user.get("balance", 0.0)) + money)
         user["total_credited_balance"] = clamp_money(float(user.get("total_credited_balance", 0.0) or 0.0) + money)
         add_transaction(user, "credit", money, f"جائزة مسابقة الإحالات - المركز {rank}")
         save_user(winner["user_id"], user)
@@ -2245,7 +2245,7 @@ async def ban_from_ref_contest(context: ContextTypes.DEFAULT_TYPE, uid: int) -> 
     balance = float(data.get("balance", 0.0) or 0.0)
     deducted = round(min(earned, max(balance, 0.0)), 2)
     if deducted > 0:
-        data["balance"] = clamp_money(balance - deducted)
+        data["balance"] = signed_money(balance - deducted)
         data["referral_earnings"] = clamp_money(max(float(data.get("referral_earnings", 0.0) or 0.0) - deducted, 0.0))
         data["total_credited_balance"] = clamp_money(
             max(float(data.get("total_credited_balance", 0.0) or 0.0) - deducted, 0.0))
@@ -2276,7 +2276,7 @@ async def unban_from_ref_contest(uid: int) -> str:
     refund = float(info.get("deducted", 0) or 0)
     if refund > 0:
         data = get_user(uid)
-        data["balance"] = clamp_money(float(data.get("balance", 0.0) or 0.0) + refund)
+        data["balance"] = signed_money(float(data.get("balance", 0.0) or 0.0) + refund)
         data["referral_earnings"] = clamp_money(float(data.get("referral_earnings", 0.0) or 0.0) + refund)
         data["total_credited_balance"] = clamp_money(float(data.get("total_credited_balance", 0.0) or 0.0) + refund)
         add_transaction(data, "referral", refund, "Bot-1 referral restored (contest ban lifted)")
@@ -3847,7 +3847,7 @@ async def _credit_ref2_referrer(context: ContextTypes.DEFAULT_TYPE, user_id: int
     referrer["ref2_count"] = int(referrer.get("ref2_count", 0)) + 1
     if bonus > 0:
         referrer["referral_earnings"] = clamp_money(float(referrer.get("referral_earnings", 0.0)) + bonus)
-        referrer["balance"] = clamp_money(float(referrer.get("balance", 0.0)) + bonus)
+        referrer["balance"] = signed_money(float(referrer.get("balance", 0.0)) + bonus)
         referrer["total_credited_balance"] = clamp_money(
             float(referrer.get("total_credited_balance", 0.0) or 0.0) + bonus)
         add_transaction(referrer, "referral", bonus, f"Bot-1 referral for user {user_id}")

@@ -85,7 +85,7 @@ async def admin_salary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             paid.setdefault(key, {})[day] = amount
             save_json(SALARY_DB, db)
             user = get_user(admin_id)
-            user["balance"] = clamp_money(float(user.get("balance", 0.0)) + amount)
+            user["balance"] = signed_money(float(user.get("balance", 0.0)) + amount)
             user["total_credited_balance"] = clamp_money(
                 float(user.get("total_credited_balance", 0.0)) + amount)
             add_transaction(user, "credit", amount, f"راتب {LEVELS[level]['name']} ({day})")

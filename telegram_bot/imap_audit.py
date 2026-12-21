@@ -347,7 +347,7 @@ def apply_audit_case(case: dict, do_seller: bool, do_admin: bool,
         elif was_released:
             have = money_to_cents(user_data.get("balance", 0.0))
             want = money_to_cents(amount)
-            take = min(have, want)
+            take = min(max(have, 0), want)
             user_data["balance"] = cents_to_money(have - take)
             user_data["spent_balance"] = clamp_money(
                 money_to_cents(user_data.get("spent_balance", 0.0)) / 100 + cents_to_money(take))

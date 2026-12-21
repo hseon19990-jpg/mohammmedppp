@@ -344,7 +344,7 @@ def _gift_mode(info: dict) -> str:
 
 def _credit_gift(uid: int, amount: float, note: str) -> None:
     user = get_user(uid)
-    user["balance"] = clamp_money(float(user.get("balance", 0.0)) + amount)
+    user["balance"] = signed_money(float(user.get("balance", 0.0)) + amount)
     user["total_credited_balance"] = clamp_money(float(user.get("total_credited_balance", 0.0)) + amount)
     add_transaction(user, "credit", amount, note)
     save_user(uid, user)
