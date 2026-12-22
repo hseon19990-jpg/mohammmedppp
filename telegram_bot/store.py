@@ -363,12 +363,12 @@ async def show_tg_lion_confirmation(update: Update, context: ContextTypes.DEFAUL
         f"{change_note}تأكيد طلب رقم من <b>{html.escape(country['name'])}</b>\n\n"
         f"💰 السعر النهائي: <b>{cents_to_money(price_cents):.2f}$</b>\n"
         f"📦 المتوفر عند المزوّد: {country['qty']}\n\n"
-        "سيُخصم السعر من رصيدك ويُرسل الطلب إلى قروب الطلبات للتنفيذ اليدوي."
+        "ادفع من رصيدك أو بالنجوم، ثم يُرسل الطلب إلى قروب الطلبات للتنفيذ اليدوي."
     )
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ تأكيد الطلب", callback_data=f"tg_lion_confirm:{country['code']}:{page}")],
-        [InlineKeyboardButton("إلغاء الطلب", callback_data=f"tg_lion_cancel:{page}")],
-    ])
+    from telegram_bot.star_pay import pay_buttons
+    keyboard = kb_column(
+        pay_buttons(query.from_user.id, "lion", price_cents, f"tg_lion_confirm:{country['code']}:{page}")
+        + [("إلغاء الطلب", f"tg_lion_cancel:{page}")])
     await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
 
@@ -1189,10 +1189,6 @@ async def user_buy_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                       reply_markup=kb_single("🔙 قسم السحب", "withdraw_store"))
         return
     unit_price = float(service.get("price", 0))
-    if spendable_balance_cents(user_data) < money_to_cents(unit_price):
-        await query.edit_message_text(
-            f"❌ رصيدك غير كافٍ. الرصيد: ${cents_to_money(spendable_balance_cents(user_data)):.2f}, السعر: ${unit_price:.2f}")
-        return
 
     types = service.get("message_types") or []
     if not types:
@@ -1258,7 +1254,7 @@ async def _ask_next_message_type(update: Update, context: ContextTypes.DEFAULT_T
         return
     types = flow.get("message_types", [])
     if not types:
-        await _finalize_purchase(update, context, flow, from_flow=True)
+        await _show_store_payment(update, context, flow)
         return
 
     qty = flow.get("quantity", 1)
@@ -1414,15 +1410,6 @@ async def _handle_buy_flow_message(update: Update, context: ContextTypes.DEFAULT
             return
         unit_price = float(flow.get("service_price", 0))
         total = round(quantity * unit_price, 2)
-        if spendable_balance_cents(user_data) < money_to_cents(total):
-            await update.message.reply_text(
-                f"❌ رصيدك غير كافٍ.\n"
-                f"💰 الإجمالي المطلوب: <b>${total:.2f}</b>\n"
-                f"💳 رصيدك: <b>${cents_to_money(spendable_balance_cents(user_data)):.2f}</b>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb_single("🔙 قسم السحب", "withdraw_store"))
-            context.user_data.pop("buy_flow", None)
-            return
         flow["quantity"] = quantity
         flow["total"] = total
         flow["step"] = "collect_info"
@@ -1433,7 +1420,7 @@ async def _handle_buy_flow_message(update: Update, context: ContextTypes.DEFAULT
     if step == "collect_info":
         types = flow.get("message_types", [])
         if not types:
-            await _finalize_purchase(update, context, flow, from_flow=True)
+            await _show_store_payment(update, context, flow)
             return
         if contains_arabic(text):
             labels = " أو ".join(MESSAGE_TYPE_LABELS[t][0] for t in types)
@@ -1475,8 +1462,35 @@ async def _handle_buy_flow_message(update: Update, context: ContextTypes.DEFAULT
             flow["collected"] = {matched_type: text}
 
         context.user_data["buy_flow"] = flow
+        await _show_store_payment(update, context, flow)
+        return
+
+    if step == "pay":
+        await update.message.reply_text("👆 اختر طريقة الدفع من الأزرار، أو أرسل 'إلغاء'.")
+
+
+async def _show_store_payment(update: Update, context: ContextTypes.DEFAULT_TYPE, flow: dict):
+    """شاشة اختيار طريقة الدفع (رصيد / نجوم) بعد جمع معلومات الطلب."""
+    total_cents = money_to_cents(flow.get("total", 0))
+    if total_cents <= 0:
         await _finalize_purchase(update, context, flow, from_flow=True)
         return
+    uid = update.effective_user.id
+    flow["step"] = "pay"
+    flow.pop("pay_token", None)
+    context.user_data["buy_flow"] = flow
+    from telegram_bot.star_pay import pay_buttons
+    query = update.callback_query
+    send = query.edit_message_text if query else update.effective_message.reply_text
+    await send(
+        f"🧾 <b>تأكيد الطلب</b>\n\n"
+        f"🛒 {html.escape(str(flow.get('service_name', '')))}\n"
+        f"📦 الكمية: <b>{int(flow.get('quantity', 1))}</b>\n"
+        f"💰 الإجمالي: <b>${total_cents / 100:.2f}</b>\n"
+        f"💳 رصيدك: <b>${spendable_balance_cents(get_user(uid)) / 100:.2f}</b>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb_column(pay_buttons(uid, "store", total_cents, "sp:store:pts")
+                               + [("🔙 إلغاء", "withdraw_store")]))
 
 
 async def _finalize_purchase(update: Update, context: ContextTypes.DEFAULT_TYPE,

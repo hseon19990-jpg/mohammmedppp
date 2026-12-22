@@ -848,6 +848,9 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("smm_adm"):
         from telegram_bot.smm_local import smm_admin_router
         await smm_admin_router(update, context)
+    elif data.startswith("sp:"):
+        from telegram_bot.star_pay import star_pay_router
+        await star_pay_router(update, context)
     elif data.startswith("smm_buy"):
         from telegram_bot.smm_order import smm_router
         await smm_router(update, context)
@@ -1225,13 +1228,13 @@ def main():
     from telegram_bot.tasks import task_my_chat_member
     from telegram_bot.tasks import task_chat_member
     from telegram_bot.referral_guard import rg_my_chat_member
-    from telegram_bot.tasks import topup_precheckout, topup_successful_payment
+    from telegram_bot.star_pay import star_precheckout, star_successful_payment
     from telegram.ext import PreCheckoutQueryHandler
     # حذف القناة الإجبارية تلقائياً عند إزالة البوت من الإشراف (group=1 كي لا يتعارض مع معالج الحملات)
     app.add_handler(ChatMemberHandler(rg_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER), group=1)
     # دفع النجوم داخل البوت (فاتورة XTR) — بدونهما لا يكتمل الدفع ولا يمكن إرجاعه لاحقاً
-    app.add_handler(PreCheckoutQueryHandler(topup_precheckout))
-    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, topup_successful_payment))
+    app.add_handler(PreCheckoutQueryHandler(star_precheckout))       # يشمل فواتير الشحن
+    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, star_successful_payment))
     app.add_handler(ChatMemberHandler(task_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(task_chat_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(router))

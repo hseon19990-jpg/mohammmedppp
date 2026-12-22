@@ -336,6 +336,7 @@ async def _show_confirm_screen(update: Update, context: ContextTypes.DEFAULT_TYP
     flow = context.user_data.get("task_flow") or {}
     flow["stage"] = "confirm"
     flow["count"] = int(count)
+    flow.pop("pay_token", None)     # تغيير العدد يلغي الفاتورة السابقة
     context.user_data["task_flow"] = flow
     uid = update.effective_user.id
     cost = _cost_cents(count)
@@ -346,8 +347,8 @@ async def _show_confirm_screen(update: Update, context: ContextTypes.DEFAULT_TYP
         f"💵 التكلفة: <b>${cost / 100:.2f}</b>\n"
         f"💰 رصيدك: <b>{_balance_text(uid)}</b>"
     )
-    await _show(update, context, text, [
-        ("✅ تأكيد ودفع", "tasks_addch_pay"),
+    from telegram_bot.star_pay import pay_buttons
+    await _show(update, context, text, pay_buttons(uid, "camp", cost, "tasks_addch_pay") + [
         ("🔢 تغيير العدد", "tasks_addch_again"),
         _back_tasks(),
     ])

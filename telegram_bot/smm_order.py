@@ -105,7 +105,9 @@ async def smm_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await reply("⚠️ أرسل رابطاً صحيحاً بلا مسافات.")
             return True
         flow.update(stage="confirm", link=text)
+        flow.pop("pay_token", None)     # أي فاتورة سابقة تصبح لاغية
         uid = update.effective_user.id
+        from telegram_bot.star_pay import pay_buttons
         await _show(
             update, context,
             "🧾 <b>تأكيد الطلب</b>\n\n"
@@ -114,7 +116,8 @@ async def smm_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"🔗 الرابط: {html.escape(text)}\n"
             f"💰 السعر: <b>{_price_text(flow['stars'])}</b>\n"
             f"💳 رصيدك: <b>{_balance_text(uid)}</b>",
-            [("✅ تأكيد ودفع", "smm_buy_ok"), ("🔙 إلغاء", "smm_all_menu")])
+            pay_buttons(uid, "smm", int(flow["stars"]) * TASK_STAR_CENTS, "smm_buy_ok")
+            + [("🔙 إلغاء", "smm_all_menu")])
         return True
     return False
 
