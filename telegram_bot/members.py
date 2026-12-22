@@ -1005,12 +1005,6 @@ async def old_email_finish(update: Update, context: ContextTypes.DEFAULT_TYPE):
                          reply_markup=kb_single(t(uid, "main_menu"), "main_menu"))
         return
 
-    if status == "unknown":
-        await _safe_edit(
-            query, t(uid, "sell_new_verify_unknown", email=tg_html_escape(email)),
-            parse_mode=ParseMode.HTML, reply_markup=retry_markup)
-        return
-
     if status == "available":
         await _safe_edit(
             query, t(uid, "old_finish_not_found", email=tg_html_escape(email),
@@ -1050,7 +1044,7 @@ async def old_email_finish(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "user_name": user.full_name or "unknown",
         "user_username": user.username or "none",
         "rejected_by_admins": [],
-        "email_existence_verified": True,
+        "email_existence_verified": status != "unknown",
     })
     user_data["pending_requests"] = pending
     user_data["pending_balance"] = clamp_money(
@@ -1078,7 +1072,8 @@ async def old_email_finish(update: Update, context: ContextTypes.DEFAULT_TYPE):
                   f"(@{tg_html_escape(user.username or 'none')})\n"
                   f"🆔 <code>{uid}</code>\n"
                   f"📧 <code>{tg_html_escape(email)}</code>\n"
-                  f"💰 <code>${amount:.2f}</code>"),
+                  f"💰 <code>${amount:.2f}</code>"
+                  + ("\n\n⚠️ <b>لم يتم التحقق آلياً من وجود الإيميل — راجعه يدوياً.</b>" if status == "unknown" else "")),
             parse_mode=ParseMode.HTML)
     except Exception:
         pass
@@ -1179,16 +1174,6 @@ async def sell_new_email_complete(update: Update, context: ContextTypes.DEFAULT_
             reply_markup=kb_single(t(uid, "main_menu"), "main_menu"))
         return
 
-    if status == "unknown":
-        await query.edit_message_text(
-            t(uid, "sell_new_verify_unknown", email=tg_html_escape(creds['email'])),
-            parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-            reply_markup=kb_vertical([
-                (t(uid, "sell_new_btn_recheck"), "sell_new_email_complete"),
-                (t(uid, "btn_cancel"), "sell_new_email_cancel"),
-            ]))
-        return
-
     if status == "available":
         await query.edit_message_text(
             f"❌ <b>لم تُنشئ الإيميل بعد!</b>\n\n"
@@ -1207,11 +1192,13 @@ async def sell_new_email_complete(update: Update, context: ContextTypes.DEFAULT_
         return
 
     update_sell_session(uid, creds["email"],
-                        status="created_verified", step="awaiting_totp")
+                        status="created_verified", step="awaiting_totp",
+                        existence_unverified=status == "unknown")
+    creds["existence_unverified"] = status == "unknown"
 
     context.user_data["step"] = "sell_new_email_totp"
     await query.edit_message_text(
-        t(uid, "sell_new_verified_created", email=tg_html_escape(creds['email'])),
+        t(uid, "sell_new_unverified_continue" if status == "unknown" else "sell_new_verified_created", email=tg_html_escape(creds['email'])),
         parse_mode=ParseMode.HTML,
         reply_markup=kb_vertical([
             (t(uid, "add_btn_video_totp"), "sell_show_video:totp"),
@@ -1262,17 +1249,6 @@ async def sell_new_email_finish_confirm(update: Update, context: ContextTypes.DE
             reply_markup=kb_single(t(uid, "main_menu"), "main_menu"))
         return
 
-    if status == "unknown":
-        await query.edit_message_text(
-            t(uid, "sell_new_verify_unknown", email=tg_html_escape(creds['email'])),
-            parse_mode=ParseMode.HTML, disable_web_page_preview=True,
-            reply_markup=kb_vertical([
-                (t(uid, "sell_new_btn_recheck"), "sell_new_email_finish_confirm"),
-                (t(uid, "sell_new_btn_complete_2fa"), "sell_new_email_complete"),
-                (t(uid, "btn_cancel"), "sell_new_email_cancel"),
-            ]))
-        return
-
     if status == "available":
         await query.edit_message_text(
             f"❌ <b>لم تُنشئ الإيميل بعد!</b>\n\n"
@@ -1309,6 +1285,7 @@ async def sell_new_email_finish_confirm(update: Update, context: ContextTypes.DE
         "user_username": user.username or "لا يوجد",
         "first_name": creds.get("first_name", ""),
         "is_bot_generated": True,
+        "email_existence_verified": status != "unknown",
         "rejected_by_admins": [],
     }
     supersede_rejected_records(user_data, creds["email"])
@@ -1335,7 +1312,8 @@ async def sell_new_email_finish_confirm(update: Update, context: ContextTypes.DE
             text=(f"🆕 <b>طلب بيع إيميل جديد (بدون 2FA)</b>\n\n"
                   f"👤 {tg_html_escape(user.full_name or 'غير معروف')} (@{tg_html_escape(user.username or 'لا يوجد')})\n"
                   f"🆔 <code>{uid}</code>\n"
-                  f"📧 <code>{tg_html_escape(creds['email'])}</code>"),
+                  f"📧 <code>{tg_html_escape(creds['email'])}</code>"
+                  + ("\n\n⚠️ <b>لم يتم التحقق آلياً من وجود الإيميل — راجعه يدوياً.</b>" if status == "unknown" else "")),
             parse_mode=ParseMode.HTML)
     except Exception:
         pass
@@ -1424,6 +1402,7 @@ async def handle_sell_new_email_totp(update: Update, context: ContextTypes.DEFAU
         "user_name": user.full_name or "unknown",
         "user_username": user.username or "none",
         "first_name": creds.get("first_name", ""), "is_bot_generated": True,
+        "email_existence_verified": not creds.get("existence_unverified", False),
         "rejected_by_admins": [],
     }
     supersede_rejected_records(user_data, creds["email"])
@@ -1649,6 +1628,7 @@ async def _open_resume_session(update: Update, context: ContextTypes.DEFAULT_TYP
         "password": session.get("password", ""),
         "first_name": session.get("first_name", ""),
         "totp": session.get("totp", ""),
+        "existence_unverified": session.get("existence_unverified", False),
     }
 
     if status == "totp_ready":

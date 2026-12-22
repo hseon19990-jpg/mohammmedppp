@@ -345,6 +345,9 @@ def generate_sell_email_credentials() -> dict:
 _EMAIL_AVAILABILITY_CACHE: Dict[str, Tuple[float, Optional[bool]]] = {}
 _LAST_CHECK_TIME = 0.0
 _CHECK_MIN_INTERVAL = 1.5
+# بعد HTTP 429 من Google نتوقف عن سؤاله لهذه المدة
+_GOOGLE_COOLDOWN_SECONDS = 600
+_GOOGLE_BLOCKED_UNTIL = 0.0
 
 _TAKEN_MARKERS = (
     "username is taken",
@@ -360,6 +363,9 @@ _TAKEN_MARKERS = (
 
 
 def check_email_availability_sync(username: str) -> Optional[bool]:
+    global _GOOGLE_BLOCKED_UNTIL
+    if time.time() < _GOOGLE_BLOCKED_UNTIL:
+        return None
     try:
         url = "https://accounts.google.com/InputValidator?resource=SignUp"
         payload = json.dumps({
@@ -407,6 +413,8 @@ def check_email_availability_sync(username: str) -> Optional[bool]:
             return None
         return True
     except Exception as exc:
+        if getattr(exc, "code", None) == 429:
+            _GOOGLE_BLOCKED_UNTIL = time.time() + _GOOGLE_COOLDOWN_SECONDS
         logger.warning("Availability check failed for %s: %s: %s",
                        username, type(exc).__name__, exc)
         return None
@@ -736,6 +744,8 @@ async def _verify_gmail_account_exists_once(email: str, context=None) -> Tuple[s
             return "available", False
         if result is False:
             return "exists", True
+        if time.time() < _GOOGLE_BLOCKED_UNTIL:
+            break
         if attempt < 2:
             await asyncio.sleep(2 + attempt)
     if api_said_missing:

@@ -236,6 +236,8 @@ async def admin_request_detail(update: Update, context: ContextTypes.DEFAULT_TYP
     msg = t(uid, "admin_req_detail_title", type=type_text)
     msg += t(uid, "admin_req_detail_seller", name=tg_html_escape(request.get('user_name', 'unknown')), username=tg_html_escape(request.get('user_username', 'none')))
     msg += t(uid, "admin_req_detail_email", email=tg_html_escape(email))
+    if request.get("email_existence_verified") is False:
+        msg += "⚠️ <b>وجود الإيميل لم يُتحقق منه آلياً — تأكد منه قبل القبول.</b>\n"
     msg += t(uid, "admin_req_detail_pass", password=tg_html_escape(request.get('password', '')))
     if has_totp:
         msg += t(uid, "admin_req_detail_totp", totp=tg_html_escape(request.get('totp', '')))
@@ -1142,6 +1144,8 @@ async def pending_detail(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = t(uid, "owner_pending_detail_title", type=type_text)
     msg += t(uid, "admin_req_detail_seller", name=tg_html_escape(request.get('user_name', 'unknown')), username=tg_html_escape(request.get('user_username', 'none')))
     msg += t(uid, "admin_req_detail_email", email=tg_html_escape(email))
+    if request.get("email_existence_verified") is False:
+        msg += "⚠️ <b>وجود الإيميل لم يُتحقق منه آلياً — تأكد منه قبل القبول.</b>\n"
     msg += t(uid, "admin_req_detail_pass", password=tg_html_escape(request.get('password', '')))
     if request.get("has_totp", False):
         msg += t(uid, "admin_req_detail_totp", totp=tg_html_escape(request.get('totp', '')))
