@@ -148,6 +148,17 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if mode == IMAP_OK_LETTER_MODE:
         await handle_imap_letter_text(update, context); return
 
+    # ═══ 0d-2. إضافة رقم يدويًا (owner): الرقم ← الكود ← كلمة 2FA إن لزم ═══
+    if mode == "manadd_phone":
+        from telegram_bot.number_manual_add import handle_manual_add_phone
+        await handle_manual_add_phone(update, context); return
+    if mode == "manadd_code":
+        from telegram_bot.number_manual_add import handle_manual_add_code
+        await handle_manual_add_code(update, context); return
+    if mode == "manadd_password":
+        from telegram_bot.number_manual_add import handle_manual_add_password
+        await handle_manual_add_password(update, context); return
+
     # ═══ 0e-2. المالك يكتب ملاحظات الذكاء الاصطناعي ═══
     if context.user_data.get("ai_notes_step") == "notes":
         await handle_ai_notes_input(update, context); return
@@ -204,6 +215,10 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ═══ 7. Support link input ═══
     if context.user_data.get("step") == "support_link_input":
         await handle_support_link_input(update, context); return
+
+    # ═══ 7b. Nshr partner key input (owner) ═══
+    if context.user_data.get("step") == "nshr_key_input":
+        await handle_nshr_key_input(update, context); return
 
     # ═══ 8. TG-Lion search ═══
     if "tg_lion_search_page" in context.user_data:
@@ -978,6 +993,16 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await pull_numbers_button(update, context)
     elif data == "numbers_browse":
         await numbers_browse(update, context)
+    elif data == "nshr_key_settings":
+        await nshr_key_settings(update, context)
+    elif data == "nshr_key_cancel":
+        await cancel_nshr_key(update, context)
+    elif data == "manadd:start":
+        from telegram_bot.number_manual_add import manual_add_start
+        await manual_add_start(update, context)
+    elif data == "manadd:cancel":
+        from telegram_bot.number_manual_add import manual_add_cancel
+        await manual_add_cancel(update, context)
     elif data == "numexport:strat":
         await numbers_export_strat(update, context)
     elif data.startswith("numbc:"):

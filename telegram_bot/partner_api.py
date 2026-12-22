@@ -9,14 +9,15 @@
 الكشف التلقائي لجلسة يرسلها المالك) يصبح متاحًا لبوت نشر تلقائيًا، فور توفره،
 دون أي خطوة تصدير يدوية.
 
-التفعيل (بدون أي شيء سري داخل الكود):
-1) أضف متغير بيئة NSHR_PARTNER_KEY في إعدادات استضافة هذا البوت (أي رمز
-   تختاره، 6 خانات على الأقل) — هذا هو «رمز ربط بوت خارجي (Nshr)».
-2) من إعدادات الشبكة (Networking) في الاستضافة، فعّل رابطًا عامًا (Public
-   Domain) لهذا البوت إن لم يكن له واحد (هذا البوت الآن يستمع أيضًا على
-   المنفذ PORT وليس فقط يسحب تحديثات تيليجرام).
-3) في بوت نشر: «🔗 رابط بوت الإيميلات» = الرابط العام لهذا البوت،
-   «🔑 رمز ربط بوت الإيميلات» = نفس قيمة NSHR_PARTNER_KEY.
+التفعيل بالكامل من داخل البوت، بلا أي متغير بيئة يُضاف يدويًا في الاستضافة:
+1) من إعدادات المالك: «🔑 رمز ربط بوت خارجي (Nshr)» — أرسل أي رمز تختاره
+   (6 خانات فأكثر) ويُحفظ داخل config.json لهذا البوت مباشرة.
+2) الاستضافة نفسها لازم أن تعرض البوت على رابط عام (Public Domain) حتى
+   يصل إليه بوت نشر؛ هذا تفعيل من إعدادات الشبكة (Networking) في لوحة
+   الاستضافة نفسها، وليس متغير بيئة — هذا الخادم يستمع أصلاً على نفس
+   المنفذ PORT الذي تضبطه الاستضافة تلقائيًا لكل تطبيق.
+3) في بوت نشر: «🔗 رابط بوت الإيميلات» = ذاك الرابط العام، و«🔑 رمز ربط
+   بوت الإيميلات» = نفس الرمز الذي أدخلته في الخطوة 1.
 4) بعدها بوت نشر يسحب تلقائيًا كل رقم فيه جلسة جاهزة هنا كل 30 ثانية.
 """
 import os
@@ -24,10 +25,17 @@ from datetime import datetime, timezone
 
 from aiohttp import web
 
-from telegram_bot.core import DATA_DIR, load_json, save_json, logger
+from telegram_bot.core import DATA_DIR, load_json, save_json, load_config, logger
 
-NSHR_PARTNER_KEY = os.environ.get("NSHR_PARTNER_KEY", "").strip()
 NUMBERS_DB = DATA_DIR / "numbers.json"
+
+
+def _partner_key() -> str:
+    """الرمز الحالي، يُقرأ من config.json (مُعدَّل من «إعدادات المالك» داخل
+    البوت). متغير البيئة NSHR_PARTNER_KEY يبقى مدعومًا كبديل احتياطي فقط
+    لمن كان يستخدمه سابقًا، ولا حاجة لإضافته."""
+    key = str(load_config().get("nshr_partner_key") or "").strip()
+    return key or os.environ.get("NSHR_PARTNER_KEY", "").strip()
 
 
 def _load() -> dict:
@@ -45,9 +53,10 @@ def _norm(phone: str) -> str:
 
 
 async def _external_sessions(request: web.Request):
-    if not NSHR_PARTNER_KEY:
+    key = _partner_key()
+    if not key:
         return web.json_response({"error": "not_configured"}, status=503)
-    if request.headers.get("X-Partner-Key", "").strip() != NSHR_PARTNER_KEY:
+    if request.headers.get("X-Partner-Key", "").strip() != key:
         return web.json_response({"error": "forbidden"}, status=403)
 
     ack = {_norm(p) for p in (request.rel_url.query.get("ack") or "").split(",") if p.strip()}
@@ -98,18 +107,18 @@ async def _external_sessions(request: web.Request):
 
 async def start_partner_api() -> None:
     """يُستدعى مرة واحدة من initialize_application على نفس حلقة أحداث البوت
-    (لا يحجب تشغيل البوت نفسه؛ aiohttp يعمل جنبًا إلى جنب مع استطلاع تيليجرام)."""
-    if not NSHR_PARTNER_KEY:
-        logger.info(
-            "NSHR_PARTNER_KEY غير مضبوط — خادم /partner/external-sessions "
-            "(لبوت نشر) معطّل. أضف المتغير لتفعيله."
-        )
-        return
+    (لا يحجب تشغيل البوت نفسه؛ aiohttp يعمل جنبًا إلى جنب مع استطلاع تيليجرام).
+
+    يبدأ الخادم دائمًا بغض النظر عن وجود الرمز الآن أو لا — لأن الرمز يُضبط
+    لاحقًا من «إعدادات المالك» داخل البوت نفسه، والخادم يقرأه عند كل طلب."""
     app = web.Application()
     app.router.add_get("/partner/external-sessions", _external_sessions)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", "8080") or "8080")
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
-    logger.info("🔗 خادم شراكة بوت نشر (Nshr) يعمل على المنفذ %s.", port)
+    try:
+        site = web.TCPSite(runner, "0.0.0.0", port)
+        await site.start()
+        logger.info("🔗 خادم شراكة بوت نشر (Nshr) يعمل على المنفذ %s.", port)
+    except Exception as e:
+        logger.warning("تعذّر تشغيل خادم شراكة بوت نشر على المنفذ %s: %s", port, e)

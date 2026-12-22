@@ -1039,6 +1039,7 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("🌐 API مواقع الرشق", "smm_adm_pn"),
         ("🛡 حماية الإحالات والنجوم", "rg_panel"),
         ("📱 الأرقام", "numbers_browse"),
+        ("🔑 رمز ربط بوت خارجي (Nshr)", "nshr_key_settings"),
         ("💰 خصم/منح نقاط", "points_management"),
         ("🔙 القائمة الرئيسية", "main_menu")
     ]
@@ -1668,6 +1669,62 @@ async def handle_support_link_input(update: Update, context: ContextTypes.DEFAUL
 
 
 async def cancel_support_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        await update.callback_query.edit_message_text("🚫 هذا الخيار للمالك فقط.")
+        return
+    context.user_data.pop("step", None)
+    await owner_panel(update, context)
+
+
+# ==================== NSHR PARTNER KEY (بلا أي متغير بيئة) ====================
+async def nshr_key_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    context.user_data["step"] = "nshr_key_input"
+    current = str(load_config().get("nshr_partner_key") or "").strip()
+    shown = f"`{current}`" if current else "غير مضبوط"
+    await query.edit_message_text(
+        "🔑 *رمز ربط بوت خارجي (Nshr)*\n\n"
+        f"الرمز الحالي: {shown}\n\n"
+        "هذا الرمز يستخدمه بوت نشر (Nshr) للاتصال بنقطة `/partner/external-sessions` "
+        "في هذا البوت وسحب الأرقام الجاهزة منه تلقائيًا.\n\n"
+        "أرسل رمزًا جديدًا (6 خانات فأكثر، أي نص تختاره)، أو أرسل «حذف» لإزالته.",
+        parse_mode=ParseMode.MARKDOWN, reply_markup=kb_single("❌ إلغاء", "nshr_key_cancel"))
+
+
+async def handle_nshr_key_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        context.user_data.pop("step", None)
+        return
+    text = update.message.text.strip()
+    if text.casefold() in {"حذف", "مسح", "delete", "remove"}:
+        config = load_config()
+        config.pop("nshr_partner_key", None)
+        save_config(config)
+        context.user_data.pop("step", None)
+        await update.message.reply_text(
+            "✅ تم حذف رمز الربط. لن يستطيع بوت نشر السحب من هذا البوت حتى تضبط رمزًا جديدًا.",
+            reply_markup=kb_single("⚙️ لوحة المالك", "owner_panel"))
+        return
+    key = re.sub(r"\s+", "", text)
+    if len(key) < 6:
+        await update.message.reply_text(
+            "⚠️ الرمز قصير جدًا. أرسل رمزًا من 6 خانات على الأقل.",
+            reply_markup=kb_single("❌ إلغاء", "nshr_key_cancel"))
+        return
+    config = load_config()
+    config["nshr_partner_key"] = key
+    save_config(config)
+    context.user_data.pop("step", None)
+    await update.message.reply_text(
+        f"✅ تم حفظ رمز الربط: `{key}`\n\n"
+        "استخدم نفس هذا الرمز في بوت نشر: «🔑 رمز ربط بوت الإيميلات».",
+        parse_mode=ParseMode.MARKDOWN, reply_markup=kb_single("⚙️ لوحة المالك", "owner_panel"))
+
+
+async def cancel_nshr_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != OWNER_ID:
         await update.callback_query.edit_message_text("🚫 هذا الخيار للمالك فقط.")
         return

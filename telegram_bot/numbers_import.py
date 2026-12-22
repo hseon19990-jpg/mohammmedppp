@@ -385,6 +385,7 @@ async def numbers_browse(update: Update, context: ContextTypes.DEFAULT_TYPE):
     buttons = [
         (f"👑 أرقام المالك ({owner_n})", "numo:owner"),
         (f"👥 أرقام الأعضاء ({member_n})", "numo:member"),
+        ("➕ إضافة رقم يدويًا", "manadd:start"),
     ]
     if bulk_n:
         buttons.append((f"🚪 طرد وإعادة تعيين 2FA لكل المجهولة ({bulk_n})", "numbulkkick:confirm"))
@@ -398,7 +399,7 @@ async def numbers_browse(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "📱 *الأرقام*\n\nلا توجد أرقام مسحوبة بعد.\n"
             "اذهب إلى «🔗 نظام الإحالة ← 📥 سحب الأرقام».")
     if not records:
-        buttons = [("🔙 إعدادات المالك", "owner_panel")]
+        buttons = [("➕ إضافة رقم يدويًا", "manadd:start"), ("🔙 إعدادات المالك", "owner_panel")]
     await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
 
 
