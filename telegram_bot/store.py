@@ -1113,9 +1113,10 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
     config = load_config()
     categories = config.get("store_categories", [])
     lion_visible = config.get("tg_lion_store_visible", True)
+    sessions_visible = config.get("tg_lion_sessions_visible", True)
     master_on = bool(get_active_master_balance_config())
     crypto_on = bool(get_active_crypto_withdrawals())
-    if not categories and not lion_visible:
+    if not categories and not lion_visible and not sessions_visible:
         buttons = []
         if master_on:
             buttons.append(("🎖️ ماستر وأرصدة", "master_balances_menu"))
@@ -1131,6 +1132,8 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
         buttons.append(("🎖️ ماستر وأرصدة", "master_balances_menu"))
     if lion_visible:
         buttons.append(("🌍 حسابات لكل الدول", "tg_lion_catalog"))
+    if config.get("tg_lion_sessions_visible", True):
+        buttons.append(("🔢 أرخص الأرقام", "tg_lion_ses_catalog"))
     if crypto_on:
         buttons.append(("💎 سحب عملات رقمية", "crypto_withdraw_menu"))
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
@@ -3132,6 +3135,9 @@ async def owner_store_section(update: Update, context: ContextTypes.DEFAULT_TYPE
     visible = config.get("tg_lion_store_visible", True)
     toggle_label = "👁️ إخفاء حسابات لكل الدول" if visible else "👁️ إظهار حسابات لكل الدول"
     buttons.append((toggle_label, "toggle_tg_lion_store"))
+    ses_visible = config.get("tg_lion_sessions_visible", True)
+    ses_toggle_label = "👁️ إخفاء أرخص الأرقام" if ses_visible else "👁️ إظهار أرخص الأرقام"
+    buttons.append((ses_toggle_label, "toggle_tg_lion_sessions"))
     buttons.append(("➕ إضافة فئة", "store_add_category"))
     buttons.append(("🗑️ حذف فئة", "store_delete_category_menu"))
     buttons.append(("🔙 إعدادات المالك", "owner_panel"))

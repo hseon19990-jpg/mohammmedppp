@@ -224,6 +224,15 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if "tg_lion_search_page" in context.user_data:
         await tg_lion_search_country_input(update, context); return
 
+    # ═══ 8b. TG-Lion sessions (أرخص الأرقام): بحث الدولة ثم العدد ═══
+    if "tg_lion_ses_search_page" in context.user_data:
+        from telegram_bot.tg_lion_sessions import tg_lion_ses_search_country_input
+        await tg_lion_ses_search_country_input(update, context); return
+    if isinstance(context.user_data.get("tg_lion_ses_qty_flow"), dict):
+        from telegram_bot.tg_lion_sessions import tg_lion_ses_handle_text
+        if await tg_lion_ses_handle_text(update, context):
+            return
+
     # ═══ 9. Contest build ═══
     if context.user_data.get("contest_build_step"):
         if user_id != OWNER_ID:
@@ -914,6 +923,64 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await tg_lion_cancel_order(update, context, page)
     elif data == "toggle_tg_lion_store":
         await toggle_tg_lion_store(update, context)
+    elif data == "tg_lion_ses_catalog":
+        from telegram_bot.tg_lion_sessions import tg_lion_ses_catalog
+        await tg_lion_ses_catalog(update, context)
+    elif data.startswith("tg_lion_ses_page:"):
+        from telegram_bot.tg_lion_sessions import tg_lion_ses_catalog
+        try:
+            page = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            page = 0
+        await tg_lion_ses_catalog(update, context, page)
+    elif data.startswith("tg_lion_ses_search_start:"):
+        from telegram_bot.tg_lion_sessions import tg_lion_ses_search_start
+        try:
+            page = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            page = 0
+        await tg_lion_ses_search_start(update, context, page)
+    elif data.startswith("tg_lion_ses_search_cancel:"):
+        from telegram_bot.tg_lion_sessions import tg_lion_ses_search_cancel
+        try:
+            page = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            page = 0
+        await tg_lion_ses_search_cancel(update, context, page)
+    elif data.startswith("tg_lion_ses_search_result:"):
+        from telegram_bot.tg_lion_sessions import tg_lion_ses_country_menu
+        parts = data.split(":")
+        if len(parts) == 3:
+            try:
+                await tg_lion_ses_country_menu(update, context, parts[1], int(parts[2]))
+            except ValueError:
+                await update.callback_query.answer("تعذر فتح الدولة.", show_alert=True)
+    elif data.startswith("tg_lion_ses_country:"):
+        from telegram_bot.tg_lion_sessions import tg_lion_ses_country_menu
+        parts = data.split(":")
+        if len(parts) == 3:
+            try:
+                await tg_lion_ses_country_menu(update, context, parts[1], int(parts[2]))
+            except ValueError:
+                await update.callback_query.answer("تعذر فتح الدولة.", show_alert=True)
+    elif data.startswith("tg_lion_ses_confirm:"):
+        from telegram_bot.tg_lion_sessions import tg_lion_ses_confirm_order
+        parts = data.split(":")
+        if len(parts) == 3:
+            try:
+                await tg_lion_ses_confirm_order(update, context, parts[1], int(parts[2]))
+            except ValueError:
+                await update.callback_query.answer("تعذر تأكيد الطلب.", show_alert=True)
+    elif data.startswith("tg_lion_ses_cancel:"):
+        from telegram_bot.tg_lion_sessions import tg_lion_ses_cancel_order
+        try:
+            page = int(data.split(":", 1)[1])
+        except (ValueError, IndexError):
+            page = 0
+        await tg_lion_ses_cancel_order(update, context, page)
+    elif data == "toggle_tg_lion_sessions":
+        from telegram_bot.tg_lion_sessions import toggle_tg_lion_sessions
+        await toggle_tg_lion_sessions(update, context)
     elif data.startswith("user_category:"):
         await user_category_menu(update, context)
     elif data.startswith("user_buy:"):

@@ -17,7 +17,8 @@ from telegram import LabeledPrice
 from telegram_bot.core import *
 from telegram_bot import tasks
 
-FLOW_KEYS = {"smm": "smm_flow", "camp": "task_flow", "lion": "tg_lion_confirmation", "store": "buy_flow"}
+FLOW_KEYS = {"smm": "smm_flow", "camp": "task_flow", "lion": "tg_lion_confirmation",
+             "ses": "tg_lion_ses_confirmation", "store": "buy_flow"}
 _PREFIX = "ebpay:"
 
 
@@ -60,6 +61,8 @@ def _current_order(kind: str, context: ContextTypes.DEFAULT_TYPE):
         return flow, tasks._cost_cents(int(flow["count"])), f"حملة @{flow.get('username')}"
     if kind == "lion" and flow.get("expires_at", 0) > time.time():
         return flow, int(flow["price_cents"]), f"رقم {flow.get('code')}"
+    if kind == "ses" and flow.get("expires_at", 0) > time.time():
+        return flow, int(flow["total_cents"]), f"{flow.get('qty')} رقم {flow.get('code')}"
     if kind == "store" and flow.get("step") == "pay":
         return flow, money_to_cents(flow.get("total", 0)), str(flow.get("service_name"))
     return None
@@ -80,6 +83,11 @@ async def _blocker(kind: str, flow: dict, uid: int, context: ContextTypes.DEFAUL
             return "هذه القناة لها حملة نشطة بالفعل."
     if kind == "lion":
         if not load_config().get("tg_lion_store_visible", True):
+            return "هذا القسم مخفي حالياً."
+        if not get_configured_purchase_channels()[1]:
+            return "قروب الطلبات غير مضبوط، تواصل مع الإدارة."
+    if kind == "ses":
+        if not load_config().get("tg_lion_sessions_visible", True):
             return "هذا القسم مخفي حالياً."
         if not get_configured_purchase_channels()[1]:
             return "قروب الطلبات غير مضبوط، تواصل مع الإدارة."
@@ -206,6 +214,9 @@ async def _run_order(kind: str, flow: dict, update: Update, context: ContextType
     elif kind == "lion":
         from telegram_bot.store import tg_lion_confirm_order
         await tg_lion_confirm_order(shim, context, flow["code"], flow["page"])
+    elif kind == "ses":
+        from telegram_bot.tg_lion_sessions import tg_lion_ses_confirm_order
+        await tg_lion_ses_confirm_order(shim, context, flow["code"], flow["page"])
 
 
 async def star_successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
