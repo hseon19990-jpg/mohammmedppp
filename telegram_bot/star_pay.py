@@ -87,10 +87,7 @@ async def _blocker(kind: str, flow: dict, uid: int, context: ContextTypes.DEFAUL
         if not get_configured_purchase_channels()[1]:
             return "قروب الطلبات غير مضبوط، تواصل مع الإدارة."
     if kind == "ses":
-        if not load_config().get("tg_lion_sessions_visible", True):
-            return "هذا القسم مخفي حالياً."
-        if not get_configured_purchase_channels()[1]:
-            return "قروب الطلبات غير مضبوط، تواصل مع الإدارة."
+        return "هذا القسم للعرض فقط، غير متاح للشراء."
     return ""
 
 
