@@ -42,6 +42,7 @@ async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         (t(uid, "btn_top_sellers"), "top_sellers"),
         (t(uid, "btn_tutorials"), "tutorials"),
         (t(uid, "btn_store"), "withdraw_store"),
+        ("📱 الأرقام", "tg_lion_type_menu"),
         ("🚀 رشق التطبيقات", "smm_all_menu"),
         (t(uid, "btn_referral"), "referral_menu"),
         (t(uid, "btn_language"), "language_menu"),
@@ -328,7 +329,7 @@ async def view_member_rejected_emails(update: Update, context: ContextTypes.DEFA
 # النص قبل معالج التعديل، (3) تحقق من صحة القيم، (4) تحديث has_totp/has_app_pass والسعر عند الإضافة.
 _EDIT_STALE_KEYS = (
     "mode", "store_action", "buy_flow", "crypto_withdraw", "master_balance",
-    "tg_lion_search_page", "ai_notes_step", "ai_key_step", "api_add_step",
+    "mm_flow", "tg_lion_search_page", "ai_notes_step", "ai_key_step", "api_add_step",
     "contest_build_step", "contest_build", "sell_new_email", "account_type",
     "admin_approval_step", "admin_completing_uid", "admin_completing_index",
     "admin_completing_token", "approval_step", "approval_uid", "approval_index",

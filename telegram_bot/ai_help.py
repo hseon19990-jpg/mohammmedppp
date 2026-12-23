@@ -156,7 +156,7 @@ def _ai_live_state() -> str:
     except Exception:
         pass
     if config.get("tg_lion_store_visible", True):
-        w.append('- "🌍 حسابات لكل الدول": a catalog of ready accounts for many countries.')
+        w.append('- Main menu "📱 الأرقام" (not inside withdraw): "أرقام لكل الدول", "أرخص الأرقام", "أرقام الأعضاء", "بيع رقم".')
     try:
         lim = get_withdraw_limits()
         if lim.get("min") is not None or lim.get("max") is not None:

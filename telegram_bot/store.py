@@ -222,33 +222,33 @@ def tg_lion_country_keyboard(countries: List[dict], page: int) -> Tuple[InlineKe
             for page_num in range(start_page, min(start_page + 7, total_pages))
         ])
     rows.append([InlineKeyboardButton("🔎 بحث عن الدولة", callback_data=f"tg_lion_search_start:{page}")])
+    rows.append([InlineKeyboardButton("🔙 رجوع", callback_data="tg_lion_type_menu")])
     return InlineKeyboardMarkup(rows), total_pages
 
 
 async def tg_lion_type_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """أول ضغطة على «🌍 حسابات لكل الدول»: يختار العضو النوع — حساب كامل أم جلسة فقط."""
+    """قسم «📱 الأرقام»: كل الدول، أرخص الأرقام، أرقام الأعضاء، بيع رقم."""
     if not await check_forced_channel(update, context):
         return
     query = update.callback_query
-    config = load_config()
-    lion_on = config.get("tg_lion_store_visible", True)
-    sessions_on = config.get("tg_lion_sessions_visible", True)
-    if query:
-        await query.answer()
-    buttons = []
-    if lion_on:
-        buttons.append(("🧾 شراء حساب", "tg_lion_catalog"))
-    if sessions_on:
-        buttons.append(("🔢 أرخص الحسابات", "tg_lion_ses_type"))
-    if not buttons:
-        if query:
-            await query.edit_message_text("⚠️ هذا القسم مخفي حالياً.")
+    if not query:
         return
-    buttons.append(("🔙 رجوع", "withdraw_store"))
-    if query:
-        await query.edit_message_text(
-            "🌍 <b>حسابات لكل الدول</b>\n\nاختر النوع:",
-            parse_mode=ParseMode.HTML, reply_markup=kb_column(buttons))
+    await query.answer()
+    context.user_data.pop("tg_lion_search_page", None)
+    config = load_config()
+    market_on = config.get("member_market_enabled", True)
+    buttons = []
+    if config.get("tg_lion_store_visible", True):
+        buttons.append(("🌍 أرقام لكل الدول", "tg_lion_catalog"))
+    if config.get("tg_lion_sessions_visible", True):
+        buttons.append(("🔢 أرخص الأرقام", "tg_lion_ses_type"))
+    if market_on:
+        buttons.append(("👥 أرقام الأعضاء", "mm:browse:0"))
+        buttons.append(("📤 بيع رقم", "mm:home"))
+    buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
+    await query.edit_message_text(
+        "📱 <b>الأرقام</b>\n\nاختر القسم:" if len(buttons) > 1 else "⚠️ هذا القسم مخفي حالياً.",
+        parse_mode=ParseMode.HTML, reply_markup=kb_column(buttons))
 
 
 async def tg_lion_catalog(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0):
@@ -488,7 +488,7 @@ async def tg_lion_confirm_order(update: Update, context: ContextTypes.DEFAULT_TY
         regular_cents = regular_before - money_to_cents(user_data.get("balance", 0))
         admin_cents = admin_before - money_to_cents(user_data.get("admin_received_balance", 0))
         add_transaction(user_data, "purchase", cents_to_money(total_cents),
-                        f"حسابات لكل الدول: {country['name']} ({country['code']})")
+                        f"أرقام لكل الدول: {country['name']} ({country['code']})")
         purchase_entry = dict(user_data["transactions"][-1])
         try:
             save_user(user.id, user_data)
@@ -517,7 +517,7 @@ async def tg_lion_confirm_order(update: Update, context: ContextTypes.DEFAULT_TY
         order_code = save_order_record(order_record)
         username = f"@{user.username}" if user.username else "لا يوجد"
         order_text = (
-            "📥 <b>طلب جديد — حسابات لكل الدول</b>\n\n"
+            "📥 <b>طلب جديد — أرقام لكل الدول</b>\n\n"
             f"🧾 رقم الطلب: <code>{order_code}</code>\n"
             f"👤 العضو: {html.escape(user.full_name or 'غير معروف')}\n"
             f"🆔 المعرف: {html.escape(username)} | <code>{user.id}</code>\n"
@@ -1255,11 +1255,9 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     config = load_config()
     categories = config.get("store_categories", [])
-    lion_visible = config.get("tg_lion_store_visible", True)
-    sessions_visible = config.get("tg_lion_sessions_visible", True)
     master_on = bool(get_active_master_balance_config())
     crypto_on = bool(get_active_crypto_withdrawals())
-    if not categories and not lion_visible and not sessions_visible:
+    if not categories:
         buttons = []
         if master_on:
             buttons.append(("🎖️ ماستر وأرصدة", "master_balances_menu"))
@@ -1273,8 +1271,6 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
     buttons = [(f"📂 {cat['name']}", f"user_category:{cat['id']}") for cat in categories]
     if master_on:
         buttons.append(("🎖️ ماستر وأرصدة", "master_balances_menu"))
-    if lion_visible or sessions_visible:
-        buttons.append(("🌍 حسابات لكل الدول", "tg_lion_type_menu"))
     if crypto_on:
         buttons.append(("💎 سحب عملات رقمية", "crypto_withdraw_menu"))
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
@@ -3274,11 +3270,12 @@ async def owner_store_section(update: Update, context: ContextTypes.DEFAULT_TYPE
     categories = config.get("store_categories", [])
     buttons = [(f"📂 {cat['name']}", f"store_category:{cat['id']}") for cat in categories]
     visible = config.get("tg_lion_store_visible", True)
-    toggle_label = "👁️ إخفاء حسابات لكل الدول" if visible else "👁️ إظهار حسابات لكل الدول"
+    toggle_label = "👁️ إخفاء أرقام لكل الدول" if visible else "👁️ إظهار أرقام لكل الدول"
     buttons.append((toggle_label, "toggle_tg_lion_store"))
     ses_visible = config.get("tg_lion_sessions_visible", True)
-    ses_toggle_label = "👁️ إخفاء أرخص الحسابات" if ses_visible else "👁️ إظهار أرخص الحسابات"
+    ses_toggle_label = "👁️ إخفاء أرخص الأرقام" if ses_visible else "👁️ إظهار أرخص الأرقام"
     buttons.append((ses_toggle_label, "toggle_tg_lion_sessions"))
+    buttons.append(("🏪 إدارة سوق الأعضاء", "mm:admin"))
     buttons.append(("➕ إضافة فئة", "store_add_category"))
     buttons.append(("🗑️ حذف فئة", "store_delete_category_menu"))
     buttons.append(("🔙 إعدادات المالك", "owner_panel"))

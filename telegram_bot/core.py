@@ -2064,8 +2064,8 @@ def format_order_details_html(order: dict) -> str:
         "rejected": "↩️ مرفوض وأُعيد المبلغ",
     }
     type_map = {
-        "tg_lion": "🌍 حسابات لكل الدول",
-        "tg_lion_ses": "🔢 أرخص الحسابات",
+        "tg_lion": "🌍 أرقام لكل الدول",
+        "tg_lion_ses": "🔢 أرخص الأرقام",
         "master_balance": "🎖️ ماستر وأرصدة",
         "crypto_withdraw": "💎 سحب عملات رقمية",
         "store_purchase": "🛒 شراء خدمة",

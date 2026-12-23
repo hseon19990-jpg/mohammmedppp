@@ -1,11 +1,11 @@
-"""أرخص الحسابات: أسعار ثابتة، أقل طلب 5، والتنفيذ يدوي عبر قروب الطلبات."""
+"""أرخص الأرقام: أسعار ثابتة، أقل طلب 5، والتنفيذ يدوي عبر قروب الطلبات."""
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from telegram_bot.core import *
 from telegram_bot.store import tg_lion_country_flag, _tg_lion_undo_debit
 
-# أسعار الحسابات (ثابتة، منقولة من الصفحة الأولى في TG-Lion بتاريخ 2026-12-23).
+# أسعار المزوّد قبل الربح (ثابتة، منقولة من الصفحة الأولى في TG-Lion بتاريخ 2026-12-23).
 SESSION_PRICES = [
     ("BD", "0.17"),
     ("SA", "0.38"),
@@ -70,6 +70,10 @@ SESSION_PRICES = [
 ]
 PAGE_SIZE = 48          # الصفحة 1 = القائمة الأولى، الصفحة 2 = الباقي
 MIN_QTY = 5
+# الربح على كل حساب: 5 سنت إذا سعر المزوّد 1$ أو أقل، و5% إذا أكثر من 1$
+FLAT_PROFIT_CENTS = 5
+PERCENT_PROFIT = 5
+PERCENT_PROFIT_THRESHOLD_CENTS = 100
 _HIDDEN = "هذا القسم مخفي حالياً."
 _EXPIRED = "انتهت صلاحية الطلب. اختر الدولة مجدداً."
 
@@ -80,7 +84,12 @@ def _visible(config: dict = None) -> bool:
 
 def _price_cents(code: str):
     price = dict(SESSION_PRICES).get(code)
-    return None if price is None else money_to_cents(price)
+    if price is None:
+        return None
+    base = money_to_cents(price)
+    if base > PERCENT_PROFIT_THRESHOLD_CENTS:
+        return base + (base * PERCENT_PROFIT + 50) // 100   # تقريب لأقرب سنت
+    return base + FLAT_PROFIT_CENTS
 
 
 def _clear(context):
@@ -101,9 +110,9 @@ async def tg_lion_ses_catalog(update: Update, context: ContextTypes.DEFAULT_TYPE
     await query.answer()
     pages = (len(SESSION_PRICES) + PAGE_SIZE - 1) // PAGE_SIZE
     page = min(max(page, 0), pages - 1)
-    buttons = [InlineKeyboardButton(f"{tg_lion_country_flag(code)} {code} {price}$",
+    buttons = [InlineKeyboardButton(f"{tg_lion_country_flag(code)} {code} {_price_cents(code) / 100:.2f}$",
                                     callback_data=f"tg_lion_ses_country:{code}:{page}")
-               for code, price in SESSION_PRICES[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
+               for code, _ in SESSION_PRICES[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
     rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
     if pages > 1:
         rows.append([InlineKeyboardButton(f"[{n + 1}]" if n == page else str(n + 1),
@@ -112,7 +121,7 @@ async def tg_lion_ses_catalog(update: Update, context: ContextTypes.DEFAULT_TYPE
     rows.append([InlineKeyboardButton("🔙 رجوع", callback_data="tg_lion_type_menu")])
     try:
         await query.edit_message_text(
-            "📋 <b>أرخص الحسابات</b>\n\nاختر الدولة:",
+            "📋 <b>أرخص الأرقام</b>\n\nاختر الدولة:",
             parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(rows))
     except Exception as exc:
         if "not modified" not in str(exc).lower():
@@ -236,7 +245,7 @@ async def tg_lion_ses_confirm_order(update, context, code: str, page: int):
         regular = regular_before - money_to_cents(user_data.get("balance", 0))
         admin = admin_before - money_to_cents(user_data.get("admin_received_balance", 0))
         add_transaction(user_data, "purchase", cents_to_money(total),
-                        f"أرخص الحسابات: {code} × {qty}")
+                        f"أرخص الأرقام: {code} × {qty}")
         entry = dict(user_data["transactions"][-1])
         try:
             save_user(user.id, user_data)
@@ -255,7 +264,7 @@ async def tg_lion_ses_confirm_order(update, context, code: str, page: int):
         })
         username = f"@{user.username}" if user.username else "لا يوجد"
         receipt = (
-            "📥 <b>طلب جديد — أرخص الحسابات</b>\n\n"
+            "📥 <b>طلب جديد — أرخص الأرقام</b>\n\n"
             f"🧾 رقم الطلب: <code>{order_code}</code>\n"
             f"👤 العضو: {html.escape(user.full_name or 'غير معروف')}\n"
             f"🆔 المعرف: {html.escape(username)} | <code>{user.id}</code>\n"
