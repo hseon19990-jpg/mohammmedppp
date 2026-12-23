@@ -305,7 +305,7 @@ async def market_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
         price = money_to_cents(value)
         flow.update(step="phone", price=price)
         await _show(update, (
-            f"سعرك: <b>{_money(price)}</b> — يظهر للمشتري بسعر <b>{_money(buyer_price_cents(price))}</b>\n\n"
+            f"سعرك: <b>{_money(price)}</b>\n\n"
             "📱 أرسل رقم الحساب بالصيغة الدولية (مثال: <code>+9647xxxxxxxxx</code>)."), cancel)
         return True
 
