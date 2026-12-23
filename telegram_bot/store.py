@@ -239,7 +239,7 @@ async def tg_lion_type_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if lion_on:
         buttons.append(("🧾 شراء حساب", "tg_lion_catalog"))
     if sessions_on:
-        buttons.append(("🔢 شراء جلسة", "tg_lion_ses_type"))
+        buttons.append(("🔢 أرخص الحسابات", "tg_lion_ses_type"))
     if not buttons:
         if query:
             await query.edit_message_text("⚠️ هذا القسم مخفي حالياً.")
@@ -3160,7 +3160,7 @@ async def owner_store_section(update: Update, context: ContextTypes.DEFAULT_TYPE
     toggle_label = "👁️ إخفاء حسابات لكل الدول" if visible else "👁️ إظهار حسابات لكل الدول"
     buttons.append((toggle_label, "toggle_tg_lion_store"))
     ses_visible = config.get("tg_lion_sessions_visible", True)
-    ses_toggle_label = "👁️ إخفاء شراء الجلسات" if ses_visible else "👁️ إظهار شراء الجلسات"
+    ses_toggle_label = "👁️ إخفاء أرخص الحسابات" if ses_visible else "👁️ إظهار أرخص الحسابات"
     buttons.append((ses_toggle_label, "toggle_tg_lion_sessions"))
     buttons.append(("➕ إضافة فئة", "store_add_category"))
     buttons.append(("🗑️ حذف فئة", "store_delete_category_menu"))

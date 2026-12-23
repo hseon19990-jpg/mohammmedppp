@@ -1,4 +1,6 @@
-"""قسم «أرخص الأرقام» — شراء جلسات أرقام (sessions) بالجملة من TG-Lion.
+"""قسم «أرخص الحسابات» (سابقاً «أرخص الأرقام») — شراء جلسات/حسابات سبام بالجملة
+من TG-Lion، مطابق لقائمة «Buy and Sell Session ← شراء جلسات ← الدول المتوفرة
+(سبام)» داخل بوت TG-Lion نفسه.
 
 يستخدم بالضبط نفس مصدر الأسعار المستخدم في «🌍 حسابات لكل الدول»
 (get_tg_lion_countries من telegram_bot.store، وهي قائمة الدول/الأسعار
@@ -45,10 +47,10 @@ async def tg_lion_ses_type_menu(update: Update, context: ContextTypes.DEFAULT_TY
     if query:
         await query.answer()
         await query.edit_message_text(
-            "🔢 <b>شراء جلسة</b>",
+            "🔢 <b>أرخص الحسابات</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=kb_column([
-                ("📦 شراء جلسات سبام", "tg_lion_ses_catalog"),
+                ("📦 الدول المتوفرة (سبام)", "tg_lion_ses_catalog"),
                 ("🔙 رجوع", "tg_lion_type_menu"),
             ]))
 
@@ -102,7 +104,7 @@ async def tg_lion_ses_catalog(update: Update, context: ContextTypes.DEFAULT_TYPE
     keyboard, total_pages = _ses_keyboard(countries, page)
     if query:
         await query.edit_message_text(
-            f"🔢 <b>أرخص الأرقام</b>\n\nاختر الدولة (السعر لكل رقم/جلسة واحدة، والحد الأدنى للطلب {TG_LION_SES_MIN_QTY} أرقام):",
+            f"🔢 <b>أرخص الحسابات</b>\n\nاختر الدولة (السعر للحساب الواحد، والحد الأدنى للطلب {TG_LION_SES_MIN_QTY} حسابات):",
             parse_mode=ParseMode.HTML, reply_markup=keyboard)
 
 
@@ -191,8 +193,8 @@ async def tg_lion_ses_country_menu(update: Update, context: ContextTypes.DEFAULT
     if query:
         await query.edit_message_text(
             f"🔢 <b>{html.escape(country['name'])}</b>\n\n"
-            f"💰 السعر لكل رقم: <b>{cents_to_money(country['price_cents']):.2f}$</b>\n\n"
-            f"✏️ أرسل عدد الأرقام التي تريد شراءها (الحد الأدنى {TG_LION_SES_MIN_QTY}):",
+            f"💰 السعر للحساب الواحد: <b>{cents_to_money(country['price_cents']):.2f}$</b>\n\n"
+            f"✏️ أرسل عدد الحسابات التي تريد شراءها (الحد الأدنى {TG_LION_SES_MIN_QTY}):",
             parse_mode=ParseMode.HTML,
             reply_markup=kb_single("🔙 رجوع", f"tg_lion_ses_page:{page}"))
 
@@ -218,7 +220,7 @@ async def tg_lion_ses_handle_text(update: Update, context: ContextTypes.DEFAULT_
     if not country:
         context.user_data.pop("tg_lion_ses_qty_flow", None)
         await update.message.reply_text(
-            "⚠️ لم تعد هذه الدولة متاحة.", reply_markup=kb_single("🔢 أرخص الأرقام", "tg_lion_ses_catalog"))
+            "⚠️ لم تعد هذه الدولة متاحة.", reply_markup=kb_single("🔢 أرخص الحسابات", "tg_lion_ses_catalog"))
         return True
     context.user_data.pop("tg_lion_ses_qty_flow", None)
     await _show_confirmation(update, context, country, qty, flow["page"])
@@ -236,8 +238,8 @@ async def _show_confirmation(update: Update, context: ContextTypes.DEFAULT_TYPE,
     }
     change_note = "⚠️ تغيّر السعر؛ راجعه ثم أكّد الطلب مجدداً.\n\n" if price_changed else ""
     text = (
-        f"{change_note}تأكيد طلب <b>{qty}</b> رقم من <b>{html.escape(country['name'])}</b>\n\n"
-        f"💰 السعر لكل رقم: {cents_to_money(price_cents):.2f}$\n"
+        f"{change_note}تأكيد طلب <b>{qty}</b> حساب من <b>{html.escape(country['name'])}</b>\n\n"
+        f"💰 السعر للحساب الواحد: {cents_to_money(price_cents):.2f}$\n"
         f"🧾 الإجمالي: <b>{cents_to_money(total_cents):.2f}$</b>\n\n"
         "ادفع من رصيدك أو بالنجوم، ثم يُرسل الطلب إلى قروب الطلبات للتنفيذ اليدوي."
     )
@@ -317,7 +319,7 @@ async def tg_lion_ses_confirm_order(update: Update, context: ContextTypes.DEFAUL
             await query.edit_message_text("❌ رصيدك غير كافٍ. لم يتم تسجيل الطلب.")
             return
         add_transaction(user_data, "purchase", cents_to_money(total_cents),
-                        f"أرخص الأرقام: {country['name']} ({country['code']}) × {qty}")
+                        f"أرخص الحسابات: {country['name']} ({country['code']}) × {qty}")
         try:
             save_user(user.id, user_data)
         except Exception:
@@ -341,18 +343,18 @@ async def tg_lion_ses_confirm_order(update: Update, context: ContextTypes.DEFAUL
             "quantity": qty,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "status": "pending",
-            "description": f"{country['name']} ({country['code']}) × {qty} رقم",
+            "description": f"{country['name']} ({country['code']}) × {qty} حساب",
         }
         order_code = save_order_record(order_record)
         username = f"@{user.username}" if user.username else "لا يوجد"
         order_text = (
-            "📥 <b>طلب جديد — أرخص الأرقام (جلسات)</b>\n\n"
+            "📥 <b>طلب جديد — أرخص الحسابات</b>\n\n"
             f"🧾 رقم الطلب: <code>{order_code}</code>\n"
             f"👤 العضو: {html.escape(user.full_name or 'غير معروف')}\n"
             f"🆔 المعرف: {html.escape(username)} | <code>{user.id}</code>\n"
             f"🌍 الدولة: <b>{html.escape(country['name'])}</b> (<code>{html.escape(country['code'])}</code>)\n"
             f"🔢 العدد المطلوب: <b>{qty}</b>\n"
-            f"💵 سعر المزوّد للرقم الواحد: {cents_to_money(country['base_price_cents']):.2f}$\n"
+            f"💵 سعر المزوّد للحساب الواحد: {cents_to_money(country['base_price_cents']):.2f}$\n"
             f"💳 المخصوم من العضو (الإجمالي): {cents_to_money(total_cents):.2f}$\n"
             "📝 الحالة: بانتظار التنفيذ اليدوي\n"
             f"⏰ {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}"

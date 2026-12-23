@@ -62,7 +62,7 @@ def _current_order(kind: str, context: ContextTypes.DEFAULT_TYPE):
     if kind == "lion" and flow.get("expires_at", 0) > time.time():
         return flow, int(flow["price_cents"]), f"رقم {flow.get('code')}"
     if kind == "ses" and flow.get("expires_at", 0) > time.time():
-        return flow, int(flow["total_cents"]), f"{flow.get('qty')} رقم {flow.get('code')}"
+        return flow, int(flow["total_cents"]), f"{flow.get('qty')} حساب {flow.get('code')}"
     if kind == "store" and flow.get("step") == "pay":
         return flow, money_to_cents(flow.get("total", 0)), str(flow.get("service_name"))
     return None
