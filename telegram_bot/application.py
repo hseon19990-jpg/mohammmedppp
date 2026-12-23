@@ -97,6 +97,12 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_forced_channel(update, context):
         return
 
+    # ═══ سوق الأعضاء (السعر ← الرقم ← الكود ← المصادقة) ═══
+    if isinstance(context.user_data.get("mm_flow"), dict):
+        from telegram_bot.member_market import market_handle_text
+        if await market_handle_text(update, context):
+            return
+
     # ═══ 0--. طلب خدمة رشق (الكمية ← الرابط) ═══
     if isinstance(context.user_data.get("smm_flow"), dict):
         from telegram_bot.smm_order import smm_handle_text
@@ -880,6 +886,9 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await smm_all_category(update, context)
     elif data.startswith("smm_all_s:"):
         await smm_all_service(update, context)
+    elif data.startswith("mm:"):
+        from telegram_bot.member_market import market_router
+        await market_router(update, context)
     elif data == "tg_lion_type_menu":
         await tg_lion_type_menu(update, context)
     elif data == "tg_lion_ses_type":
@@ -1266,6 +1275,8 @@ async def initialize_application(application: Application):
         application.job_queue.run_repeating(tasks_leave_check_job, interval=1800, first=600)
         from telegram_bot.numbers_import import numbers_twofa_reset_job
         application.job_queue.run_repeating(numbers_twofa_reset_job, interval=600, first=180)
+        from telegram_bot.member_market import market_payout_job
+        application.job_queue.run_repeating(market_payout_job, interval=300, first=90)
     await application.bot.set_my_commands(
         [
             BotCommand("start", "check your account status"),
