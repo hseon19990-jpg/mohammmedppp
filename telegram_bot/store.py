@@ -1159,7 +1159,7 @@ async def _rejectable_order(update: Update):
         return None
     code = query.data.split(":", 1)[1]
     order = get_order_record(code)
-    if not order or order.get("type") != "tg_lion":
+    if not order or order.get("type") not in ("tg_lion", "tg_lion_ses"):
         await query.answer("⚠️ الطلب غير موجود.", show_alert=True)
         return None
     if order.get("status") != "pending":

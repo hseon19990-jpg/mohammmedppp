@@ -2065,6 +2065,7 @@ def format_order_details_html(order: dict) -> str:
     }
     type_map = {
         "tg_lion": "🌍 حسابات لكل الدول",
+        "tg_lion_ses": "🔢 أرخص الحسابات",
         "master_balance": "🎖️ ماستر وأرصدة",
         "crypto_withdraw": "💎 سحب عملات رقمية",
         "store_purchase": "🛒 شراء خدمة",
