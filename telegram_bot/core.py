@@ -2061,6 +2061,7 @@ def format_order_details_html(order: dict) -> str:
         "pending": "⏳ قيد الانتظار",
         "completed": "✅ مكتمل",
         "failed": "❌ فشل",
+        "rejected": "↩️ مرفوض وأُعيد المبلغ",
     }
     type_map = {
         "tg_lion": "🌍 حسابات لكل الدول",

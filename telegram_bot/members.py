@@ -219,7 +219,7 @@ async def my_transactions(update: Update, context: ContextTypes.DEFAULT_TYPE):
                   "referral": "🎁", "purchase": "🛒", "admin_bonus": "🛠",
                   "admin_bonus_pending": "⏳", "admin_bonus_release": "✅",
                   "approved_rejection": "❌", "admin_bonus_reversal": "↩️",
-                  "crypto_withdraw": "💎"}
+                  "crypto_withdraw": "💎", "refund": "↩️"}
     lines = [t(uid, "transactions_title"), ""]
     for tx in transactions[-20:][::-1]:
         icon = kind_icons.get(tx.get("kind", ""), "•")

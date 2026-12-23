@@ -487,6 +487,12 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await master_pick(update, context)
     elif data.startswith("complete_order:"):
         await complete_order_callback(update, context)
+    elif data.startswith("reject_order:"):
+        await reject_order_callback(update, context)
+    elif data.startswith("confirm_reject_order:"):
+        await confirm_reject_order(update, context)
+    elif data.startswith("back_order:"):
+        await back_order_callback(update, context)
     elif data.startswith("confirm_complete_order:"):
         await confirm_complete_order(update, context)
 

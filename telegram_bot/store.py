@@ -403,6 +403,30 @@ async def tg_lion_cancel_order(update: Update, context: ContextTypes.DEFAULT_TYP
     await tg_lion_catalog(update, context, page)
 
 
+def _tg_lion_restore_balances(user_data: dict, total_cents: int, regular_cents: int, admin_cents: int):
+    """يعيد المبلغ إلى نفس الرصيدين اللذين خُصم منهما."""
+    for key, delta in (("balance", regular_cents), ("admin_received_balance", admin_cents),
+                       ("spent_balance", -total_cents)):
+        user_data[key] = cents_to_money(money_to_cents(user_data.get(key, 0)) + delta)
+
+
+def _tg_lion_undo_debit(user_id: int, total_cents: int, regular_cents: int,
+                        admin_cents: int, entry: dict):
+    """تراجع كامل عن شراء لم يُسجَّل: الرصيد + سطر الشراء من السجلين."""
+    try:
+        user_data = get_user(user_id)
+        # إن لم يُحفظ الخصم أصلاً فلا يوجد ما نتراجع عنه
+        if entry not in user_data.get("transactions", []):
+            return
+        _tg_lion_restore_balances(user_data, total_cents, regular_cents, admin_cents)
+        for key in ("transactions", "balance_log"):
+            if entry in user_data.get(key, []):
+                user_data[key].remove(entry)
+        save_user(user_id, user_data)
+    except Exception:
+        logger.exception("TG-Lion debit rollback failed for user %s", user_id)
+
+
 async def tg_lion_confirm_order(update: Update, context: ContextTypes.DEFAULT_TYPE, code: str, page: int):
     if not await check_forced_channel(update, context):
         return
@@ -456,21 +480,21 @@ async def tg_lion_confirm_order(update: Update, context: ContextTypes.DEFAULT_TY
                 f"السعر: {cents_to_money(total_cents):.2f}$",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("إلغاء الطلب", callback_data=f"tg_lion_cancel:{page}")]]))
             return
-        snapshot = {key: (key in user_data, user_data.get(key))
-                    for key in ("balance", "admin_received_balance", "spent_balance", "transactions")}
+        regular_before = money_to_cents(user_data.get("balance", 0))
+        admin_before = money_to_cents(user_data.get("admin_received_balance", 0))
         if not debit_spendable_balance(user_data, total_cents):
             await query.edit_message_text("❌ رصيدك غير كافٍ. لم يتم تسجيل الطلب.")
             return
+        regular_cents = regular_before - money_to_cents(user_data.get("balance", 0))
+        admin_cents = admin_before - money_to_cents(user_data.get("admin_received_balance", 0))
         add_transaction(user_data, "purchase", cents_to_money(total_cents),
                         f"حسابات لكل الدول: {country['name']} ({country['code']})")
+        purchase_entry = dict(user_data["transactions"][-1])
         try:
             save_user(user.id, user_data)
-        except Exception as exc:
-            for key, (existed, value) in snapshot.items():
-                if existed: user_data[key] = value
-                else: user_data.pop(key, None)
-            try: save_user(user.id, user_data)
-            except Exception: pass
+        except Exception:
+            logger.exception("TG-Lion debit could not be saved")
+            _tg_lion_undo_debit(user.id, total_cents, regular_cents, admin_cents, purchase_entry)
             await query.edit_message_text("⚠️ تعذر تسجيل الخصم. لم يتم إرسال الطلب؛ حاول مجدداً لاحقاً.")
             return
         order_record = {
@@ -482,6 +506,8 @@ async def tg_lion_confirm_order(update: Update, context: ContextTypes.DEFAULT_TY
             "user_username": user.username or "",
             "total": cents_to_money(total_cents),
             "price_cents": total_cents,
+            "regular_cents": regular_cents,
+            "admin_cents": admin_cents,
             "base_price": cents_to_money(country["base_price_cents"]),
             "quantity": 1,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -505,13 +531,12 @@ async def tg_lion_confirm_order(update: Update, context: ContextTypes.DEFAULT_TY
         try:
             await context.bot.send_message(
                 chat_id=purchase_channel, text=order_text, parse_mode=ParseMode.HTML,
-                reply_markup=kb_single("✅ اكتمل الطلب", f"complete_order:{order_code}"))
+                reply_markup=kb_column([
+                    ("✅ اكتمل الطلب", f"complete_order:{order_code}"),
+                    ("❌ رفض وإرجاع المبلغ", f"reject_order:{order_code}"),
+                ]))
         except Exception as exc:
-            for key, (existed, value) in snapshot.items():
-                if existed: user_data[key] = value
-                else: user_data.pop(key, None)
-            try: save_user(user.id, user_data)
-            except Exception: pass
+            _tg_lion_undo_debit(user.id, total_cents, regular_cents, admin_cents, purchase_entry)
             delete_order_record(order_code)
             logger.warning("TG-Lion order receipt delivery failed (%s)", type(exc).__name__)
             await query.edit_message_text("⚠️ تعذر إرسال الطلب إلى قروب الطلبات؛ أُعيد الرصيد إن أمكن. حاول مجدداً لاحقاً.")
@@ -1063,6 +1088,9 @@ async def complete_order_callback(update: Update, context: ContextTypes.DEFAULT_
         await query.answer("⚠️ الطلب غير موجود.", show_alert=True)
         return
     details = format_order_details_html(order)
+    if order.get("status") == "rejected":
+        await query.answer("ℹ️ هذا الطلب مرفوض وأُعيد مبلغه.", show_alert=True)
+        return
     if order.get("status") == "completed":
         await query.answer("ℹ️ هذا الطلب مكتمل مسبقاً.", show_alert=True)
         await query.edit_message_text(details, parse_mode=ParseMode.HTML,
@@ -1091,6 +1119,9 @@ async def confirm_complete_order(update: Update, context: ContextTypes.DEFAULT_T
     if not order:
         await query.answer("⚠️ الطلب غير موجود.", show_alert=True)
         return
+    if order.get("status") == "rejected":
+        await query.answer("ℹ️ هذا الطلب مرفوض وأُعيد مبلغه.", show_alert=True)
+        return
     if order.get("status") == "completed":
         await query.answer("ℹ️ مكتمل مسبقاً.", show_alert=True)
         return
@@ -1116,6 +1147,92 @@ async def confirm_complete_order(update: Update, context: ContextTypes.DEFAULT_T
             logger.exception("Failed to notify member about order completion")
     await query.edit_message_text(
         format_order_details_html(order), parse_mode=ParseMode.HTML,
+        reply_markup=kb_single("🔙 إغلاق", "noop"))
+
+
+# ==================== رفض طلب وإرجاع المبلغ ====================
+async def _rejectable_order(update: Update):
+    """(code, order) إن كان الضاغط هو المالك والطلب قابلاً للرفض، وإلا None."""
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 الرفض والإرجاع للمالك فقط.", show_alert=True)
+        return None
+    code = query.data.split(":", 1)[1]
+    order = get_order_record(code)
+    if not order or order.get("type") != "tg_lion":
+        await query.answer("⚠️ الطلب غير موجود.", show_alert=True)
+        return None
+    if order.get("status") != "pending":
+        await query.answer("ℹ️ تمت معالجة هذا الطلب مسبقاً.", show_alert=True)
+        return None
+    return code, order
+
+
+async def reject_order_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    found = await _rejectable_order(update)
+    if not found:
+        return
+    code, order = found
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text(
+        format_order_details_html(order), parse_mode=ParseMode.HTML,
+        reply_markup=kb_column([
+            ("❌ تأكيد الرفض وإرجاع المبلغ", f"confirm_reject_order:{code}"),
+            ("🔙 تراجع", f"back_order:{code}"),
+        ]))
+
+
+async def back_order_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    found = await _rejectable_order(update)
+    if not found:
+        return
+    code, order = found
+    query = update.callback_query
+    await query.answer()
+    await query.edit_message_text(
+        format_order_details_html(order), parse_mode=ParseMode.HTML,
+        reply_markup=kb_column([
+            ("✅ اكتمل الطلب", f"complete_order:{code}"),
+            ("❌ رفض وإرجاع المبلغ", f"reject_order:{code}"),
+        ]))
+
+
+async def confirm_reject_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    found = await _rejectable_order(update)
+    if not found:
+        return
+    code, order = found
+    query = update.callback_query
+    user_id = order["user_id"]
+    total_cents = int(order["price_cents"])
+    # الطلبات القديمة لا تحفظ مصدر الخصم، فتُعاد إلى الرصيد الأساسي
+    regular_cents = int(order.get("regular_cents", total_cents))
+    admin_cents = int(order.get("admin_cents", 0))
+    # نغيّر الحالة أولاً (دون await) حتى لا يُرجَع المبلغ مرتين
+    update_order_record(code, status="rejected", rejected_by=update.effective_user.id,
+                        rejected_at=datetime.now(timezone.utc).isoformat())
+    try:
+        user_data = get_user(user_id)
+        _tg_lion_restore_balances(user_data, total_cents, regular_cents, admin_cents)
+        add_transaction(user_data, "refund", cents_to_money(total_cents), f"استرجاع طلب {code}")
+        save_user(user_id, user_data)
+    except Exception:
+        logger.exception("Refund failed for order %s", code)
+        update_order_record(code, status="pending")
+        await query.answer("⚠️ تعذر إرجاع المبلغ، حاول مجدداً.", show_alert=True)
+        return
+    await query.answer("✅ أُعيد المبلغ للعضو.")
+    try:
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=(f"❌ <b>تم رفض طلبك</b>\n\n🧾 كود الطلب: <code>{code}</code>\n"
+                  f"💰 أُعيد إلى رصيدك: <b>{cents_to_money(total_cents):.2f}$</b>"),
+            parse_mode=ParseMode.HTML)
+    except Exception:
+        logger.exception("Failed to notify member about order rejection")
+    await query.edit_message_text(
+        format_order_details_html(get_order_record(code)), parse_mode=ParseMode.HTML,
         reply_markup=kb_single("🔙 إغلاق", "noop"))
 
 
