@@ -874,6 +874,11 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await smm_all_category(update, context)
     elif data.startswith("smm_all_s:"):
         await smm_all_service(update, context)
+    elif data == "tg_lion_type_menu":
+        await tg_lion_type_menu(update, context)
+    elif data == "tg_lion_ses_type":
+        from telegram_bot.tg_lion_sessions import tg_lion_ses_type_menu
+        await tg_lion_ses_type_menu(update, context)
     elif data == "tg_lion_catalog":
         await tg_lion_catalog(update, context)
     elif data.startswith("tg_lion_page:"):

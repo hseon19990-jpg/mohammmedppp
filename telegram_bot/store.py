@@ -225,6 +225,32 @@ def tg_lion_country_keyboard(countries: List[dict], page: int) -> Tuple[InlineKe
     return InlineKeyboardMarkup(rows), total_pages
 
 
+async def tg_lion_type_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """أول ضغطة على «🌍 حسابات لكل الدول»: يختار العضو النوع — حساب كامل أم جلسة فقط."""
+    if not await check_forced_channel(update, context):
+        return
+    query = update.callback_query
+    config = load_config()
+    lion_on = config.get("tg_lion_store_visible", True)
+    sessions_on = config.get("tg_lion_sessions_visible", True)
+    if query:
+        await query.answer()
+    buttons = []
+    if lion_on:
+        buttons.append(("🧾 شراء حساب", "tg_lion_catalog"))
+    if sessions_on:
+        buttons.append(("🔢 شراء جلسة", "tg_lion_ses_type"))
+    if not buttons:
+        if query:
+            await query.edit_message_text("⚠️ هذا القسم مخفي حالياً.")
+        return
+    buttons.append(("🔙 رجوع", "withdraw_store"))
+    if query:
+        await query.edit_message_text(
+            "🌍 <b>حسابات لكل الدول</b>\n\nاختر النوع:",
+            parse_mode=ParseMode.HTML, reply_markup=kb_column(buttons))
+
+
 async def tg_lion_catalog(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0):
     if not await check_forced_channel(update, context):
         return
@@ -1130,10 +1156,8 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
     buttons = [(f"📂 {cat['name']}", f"user_category:{cat['id']}") for cat in categories]
     if master_on:
         buttons.append(("🎖️ ماستر وأرصدة", "master_balances_menu"))
-    if lion_visible:
-        buttons.append(("🌍 حسابات لكل الدول", "tg_lion_catalog"))
-    if config.get("tg_lion_sessions_visible", True):
-        buttons.append(("🔢 أرخص الأرقام", "tg_lion_ses_catalog"))
+    if lion_visible or sessions_visible:
+        buttons.append(("🌍 حسابات لكل الدول", "tg_lion_type_menu"))
     if crypto_on:
         buttons.append(("💎 سحب عملات رقمية", "crypto_withdraw_menu"))
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
@@ -3136,7 +3160,7 @@ async def owner_store_section(update: Update, context: ContextTypes.DEFAULT_TYPE
     toggle_label = "👁️ إخفاء حسابات لكل الدول" if visible else "👁️ إظهار حسابات لكل الدول"
     buttons.append((toggle_label, "toggle_tg_lion_store"))
     ses_visible = config.get("tg_lion_sessions_visible", True)
-    ses_toggle_label = "👁️ إخفاء أرخص الأرقام" if ses_visible else "👁️ إظهار أرخص الأرقام"
+    ses_toggle_label = "👁️ إخفاء شراء الجلسات" if ses_visible else "👁️ إظهار شراء الجلسات"
     buttons.append((ses_toggle_label, "toggle_tg_lion_sessions"))
     buttons.append(("➕ إضافة فئة", "store_add_category"))
     buttons.append(("🗑️ حذف فئة", "store_delete_category_menu"))

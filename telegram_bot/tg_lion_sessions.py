@@ -33,6 +33,26 @@ def _visible(config: dict = None) -> bool:
     return (config or load_config()).get("tg_lion_sessions_visible", True)
 
 
+async def tg_lion_ses_type_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """بعد اختيار «🔢 شراء جلسة» من قائمة النوع: زر واحد لشراء جلسات سبام."""
+    if not await check_forced_channel(update, context):
+        return
+    query = update.callback_query
+    if not _visible():
+        if query:
+            await query.answer("هذا القسم مخفي حالياً.", show_alert=True)
+        return
+    if query:
+        await query.answer()
+        await query.edit_message_text(
+            "🔢 <b>شراء جلسة</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb_column([
+                ("📦 شراء جلسات سبام", "tg_lion_ses_catalog"),
+                ("🔙 رجوع", "tg_lion_type_menu"),
+            ]))
+
+
 # ==================== القائمة والتصفّح ====================
 def _ses_keyboard(countries: list, page: int):
     page_size = 14
