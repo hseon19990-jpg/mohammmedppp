@@ -2199,6 +2199,25 @@ def clear_edit_state(context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop(key, None)
 
 
+_PENDING_INPUT_KEYS = (
+    "mm_flow", "smm_flow", "task_flow", "crypto_withdraw", "master_balance", "mode", "step",
+    "ai_notes_step", "ai_key_step", "api_add_step", "buy_flow", "store_action",
+    "tg_lion_search_page", "tg_lion_ses_search_page", "tg_lion_ses_qty_flow",
+    "contest_build_step", "admin_approval_step", "approval_step",
+)
+
+
+def clear_pending_input(context: ContextTypes.DEFAULT_TYPE, user_id: int):
+    """يلغي أي خطوة تنتظر رسالة من العضو، حتى لا يلتقط زر قديم رسالة الزر الجديد."""
+    clear_edit_state(context)
+    for key in _PENDING_INPUT_KEYS:
+        context.user_data.pop(key, None)
+    had_purchase = PENDING_PURCHASES.pop(user_id, None) is not None
+    had_session = SESSIONS.pop(user_id, None) is not None
+    if had_purchase or had_session:
+        save_sessions()
+
+
 def tg_html_escape(value: Any) -> str:
     return html.escape(str(value), quote=False)
 

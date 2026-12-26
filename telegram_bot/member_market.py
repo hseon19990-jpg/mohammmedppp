@@ -18,6 +18,8 @@ from contextlib import asynccontextmanager
 
 from telegram_bot.core import *
 from telegram_bot.core import get_imap_host
+from decimal import Decimal, ROUND_CEILING
+
 from telegram import LabeledPrice
 from telegram_bot.numbers_import import _load as _load_numbers, _save as _save_numbers
 from telegram_bot.session_import import _guess_country
@@ -26,7 +28,7 @@ from telegram_bot.store import _tg_lion_restore_balances, _tg_lion_undo_debit
 MARKET_DB = DATA_DIR / "member_market.json"
 PRICE_MULTIPLIER = 2        # سعر المشتري = سعر البائع × 2
 MIN_PRICE_CENTS = 1         # أصغر وحدة يدعمها رصيد البوت
-MAX_PRICE_CENTS = 250       # حد سعر البائع
+MAX_PRICE_CENTS = 100000    # حد أمان فقط
 PENDING_TTL = 3600          # مهلة تسجيل الخروج قبل إلغاء العرض غير المكتمل
 PAGE_SIZE = 20
 
@@ -294,7 +296,8 @@ async def _sell_start(update, context):
     await _drop_login(uid)
     context.user_data["mm_flow"] = {"step": "price"}
     await _show(update, (
-        "💰 أرسل <b>سعر الحساب</b> الذي تريد بيعه بالدولار (مثال: 0.50).\n\n"
+        "💰 أرسل <b>السعر</b> الذي تريد استلامه بالدولار (مثال: <code>0.2</code> أي 20 سنتاً).\n"
+        "سيُعرض للمشتري بضعفه.\n\n"
         "⚠️ بِع حساباً أنشأته أنت فقط. عند استلام البوت له تُمسح كل محادثاته وجهات اتصاله "
         "نهائياً، حتى لو استرجعته لاحقاً."),
         [("❌ إلغاء", "mm:abort")])
@@ -352,11 +355,13 @@ async def market_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     if step == "price":
         value = text.replace("$", "").replace(",", ".").strip()
-        if not re.fullmatch(r"\d{1,3}(\.\d{1,2})?", value) or not \
-                MIN_PRICE_CENTS <= money_to_cents(value) <= MAX_PRICE_CENTS:
-            await _show(update, f"❌ أرسل سعراً بين {_money(MIN_PRICE_CENTS)} و {_money(MAX_PRICE_CENTS)}.", cancel)
+        price = 0
+        if re.fullmatch(r"\d{1,4}(\.\d{1,8})?", value) and Decimal(value) > 0:
+            # الرصيد لا يقبل أقل من سنت، فيُقرَّب للأعلى
+            price = int((Decimal(value) * 100).to_integral_value(rounding=ROUND_CEILING))
+        if not MIN_PRICE_CENTS <= price <= MAX_PRICE_CENTS:
+            await _show(update, "❌ أرسل السعر رقماً، مثل 0.2", cancel)
             return True
-        price = money_to_cents(value)
         flow.update(step="phone", price=price)
         await _show(update, (
             f"سعرك: <b>{_money(price)}</b>\n\n"

@@ -392,11 +392,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await rg_on_start(update, context)
     if not await check_forced_channel(update, context):
         return
-    clear_edit_state(context)
-    if context.user_data.get("mode") == IMAP_AUDIT_MODE:
-        context.user_data.pop("mode", None)
-    SESSIONS.pop(update.effective_user.id, None)
-    save_sessions()
+    clear_pending_input(context, update.effective_user.id)
     if notice:
         await update.message.reply_text(notice)
     if await process_pending_referrals(update, context):
@@ -411,6 +407,15 @@ async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==================== ROUTER ====================
+_NAV_BUTTONS = frozenset({
+    "main_menu", "ask_ai", "sell_email_menu", "sell_new_email", "gifts_menu", "tasks_menu",
+    "tasks_topup", "my_accounts", "top_sellers", "tutorials", "withdraw_store",
+    "tg_lion_type_menu", "smm_all_menu", "referral_menu", "language_menu", "volunteer_menu",
+    "invsup_panel", "invsup_promo", "admin_panel", "admin_settings", "owner_panel",
+    "mm:home", "mm:sell", "mm:browse:0", "mm:admin",
+})
+
+
 async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query:
@@ -428,6 +433,10 @@ async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     if not await check_forced_channel(update, context):
         return
+
+    # الانتقال إلى أي قائمة رئيسية يلغي الخطوة السابقة
+    if data in _NAV_BUTTONS:
+        clear_pending_input(context, update.effective_user.id)
 
     if data.startswith("rg_"):
         from telegram_bot.referral_guard import rg_router
