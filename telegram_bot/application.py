@@ -1350,6 +1350,9 @@ def main():
     app.add_handler(ChatMemberHandler(task_chat_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CommandHandler("release", owner_release_command))
     app.add_handler(CallbackQueryHandler(owner_release_confirm, pattern=r"^orel:"))
+    app.add_handler(CallbackQueryHandler(owner_release_clear), group=-4)
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, owner_release_input), group=-4)
+    app.add_handler(CallbackQueryHandler(owner_release_menu, pattern=r"^orel_menu$"))
     app.add_handler(CallbackQueryHandler(router))
     from telegram.ext import TypeHandler
     from telegram_bot.referral_guard import rg_mark_activity

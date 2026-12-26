@@ -1032,6 +1032,7 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("🕵️ خسائر الإيميلات المكررة", "dup_loss_report"),
         ("🧾 تتبع رصيد عضو", "balance_trace"),
         ("🔍 فحص إيميل", "check_email_by_address"),
+               ("🔓 تحرير الإيميلات", "orel_menu"),
         ("🗑 الإيميلات المحذوفة", "deleted_emails"),
         ("🔐 فحص IMAP", "imap_check_menu"),
         ("🔗 نظام الإحالة", "referral_settings"),
