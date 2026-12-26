@@ -263,6 +263,23 @@ async def _replace_recovery_email(client, password: str):
         email=address, email_code_callback=read_code), timeout=90)
 
 
+async def _try_recovery_email(client, password: str) -> bool:
+    """يغيّر بريد الاسترداد أو يضيف واحداً. عند الفشل تُتخطى الخطوة."""
+    if not password or not _db().get("emails"):
+        return False
+    try:
+        await _replace_recovery_email(client, password)
+        return True
+    except Exception as exc:
+        logger.warning("market: recovery email skipped (%s)", type(exc).__name__)
+        try:
+            from telethon.tl.functions.account import CancelPasswordEmailRequest
+            await asyncio.wait_for(client(CancelPasswordEmailRequest()), timeout=15)
+        except Exception:
+            pass
+        return False
+
+
 # ==================== البيع ====================
 async def _sell_start(update, context):
     uid = update.effective_user.id
@@ -470,28 +487,15 @@ async def _verify(update, context, lid: str, item: dict):
             await _show(update, "⚠️ الحساب مربوط ببريد لتسجيل الدخول. احذفه ثم أعد التحقق.", retry)
             return
         has_recovery = getattr(info, "has_recovery", False)
-        if has_recovery and not _db().get("emails"):
-            await _show(update, "⚠️ لا يمكن تغيير بريد الاسترداد حالياً. احذفه من حسابك ثم أعد التحقق.", retry)
-            return
         old = dec(item.get("password", ""))
         new = secrets.token_urlsafe(9)
         # نحفظ الكلمة الجديدة قبل التغيير حتى لا تضيع لو انقطع الاتصال
         _update(lid, password_new=enc(new))
         await asyncio.wait_for(client.edit_2fa(current_password=old or None, new_password=new), timeout=30)
         _update(lid, password=enc(new), password_new="")
-        if has_recovery:
-            await _show(update, "⏳ جاري تغيير بريد الاسترداد...", [])
-            try:
-                await _replace_recovery_email(client, new)
-            except Exception as exc:
-                logger.warning("market: recovery email change failed (%s)", type(exc).__name__)
-                # بعض الحسابات لا تقبل تغيير البريد: نتخطى الخطوة ونبلغ المالك
-                _update(lid, recovery_kept=True)
-                await _notify(context, OWNER_ID, (
-                    f"⚠️ تعذر تغيير بريد الاسترداد للرقم <code>{item['phone']}</code>، وعُرض وبريد البائع باقٍ عليه.\n"
-                    f"البائع: <code>{item['seller_id']}</code>"), [("🏪 إدارة السوق", "mm:admin")])
-            else:
-                _update(lid, recovery_replaced=True, recovery_kept=False)
+        await _show(update, "⏳ جاري تجهيز الحساب...", [])
+        replaced = await _try_recovery_email(client, new)
+        _update(lid, recovery_replaced=replaced, recovery_kept=has_recovery and not replaced)
         if await _session_count(client) != 1:
             await _show(update, "⚠️ ظهرت جلسة أخرى أثناء التجهيز. أنهِها ثم أعد التحقق.", retry)
             return
@@ -750,12 +754,15 @@ async def _own_publish(context, rid: str, cents: int, stars: int) -> str:
         info = await _password_info(client)
         if getattr(info, "has_password", False) and not password:
             return "⚠️ رمز 2FA لهذا الرقم مجهول، لا يمكن عرضه."
-        if getattr(info, "has_recovery", False) or getattr(info, "login_email_pattern", None):
-            return "⚠️ على الحساب بريد استرداد أو بريد دخول. احذفه أولاً."
+        if getattr(info, "login_email_pattern", None):
+            return "⚠️ على الحساب بريد دخول. احذفه أولاً."
         if await _health(client) != "ok":
             return "⚠️ الحساب محظور أو مجمّد أو تعذر فحصه."
         if not await _wipe(client):
             return "⚠️ تعذر مسح المحادثات، لم يُنشر الرقم."
+        replaced = await _try_recovery_email(client, password)
+        listing["recovery_replaced"] = replaced
+        listing["recovery_kept"] = bool(getattr(info, "has_recovery", False)) and not replaced
     data = _db()
     data["listings"][secrets.token_hex(4)] = listing
     _save(data)
@@ -1066,7 +1073,8 @@ async def _case(update, context, lid: str, item: dict):
             f"💰 دفع المشتري: {_paid_text(item)}\n"
             f"🕒 وقت الشراء: {str(item.get('sold_at', ''))[:16]} UTC\n"
             f"📝 سبب الطعن: {html.escape(item.get('dispute_reason') or 'غير مسجل')}\n"
-            f"الحالة: {state}")
+            f"الحالة: {state}"
+            + ("\n⚠️ بريد الاسترداد القديم باقٍ على الحساب." if item.get("recovery_kept") else ""))
     rows = []
     if payout == "disputed":
         rows = [("↩️ أرجِع المبلغ للمشتري", f"mm:ask:{lid}"), ("✅ ارفض الشكوى", f"mm:pay:{lid}")]
