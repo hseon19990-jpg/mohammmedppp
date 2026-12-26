@@ -33,7 +33,10 @@ MAX_PRICE_CENTS = 100000    # حد أمان فقط
 PENDING_TTL = 3600          # مهلة تسجيل الخروج قبل إلغاء العرض غير المكتمل
 PAGE_SIZE = 20
 
-_LOCK = asyncio.Lock()      # يحمي ملف السوق بين أزرار الأعضاء ومهمة التحويل
+_BUSY = set()               # عروض عليها عملية جارية: تمنع بيع/سحب الرقم مرتين
+_USER_LOCKS = {}            # يحفظ ترتيب رسائل العضو الواحد
+# عمليات تتصل بتيليجرام أو الإيميل: تعمل بالخلفية حتى لا يتوقف البوت لباقي الأعضاء
+_SLOW_ACTIONS = {"verify", "withdraw", "buy", "code", "done", "release", "kick"}
 _LOGINS = {}                # uid -> {"client", "phone", "hash", "price"}
 _ACTIVE = ("pending", "listed", "returning", "suspended")
 
@@ -267,8 +270,8 @@ async def _replace_recovery_email(client, password: str):
     start = await asyncio.to_thread(_fetch_mail_code_sync, address, app_password)
 
     async def read_code(length):
-        for _ in range(10):
-            await asyncio.sleep(3)
+        for _ in range(30):
+            await asyncio.sleep(1)
             code = await asyncio.to_thread(_fetch_mail_code_sync, address, app_password, start)
             if code:
                 return code
@@ -317,7 +320,31 @@ async def _sell_start(update, context):
         [("❌ إلغاء", "mm:abort")])
 
 
+def _background(context, update, coroutine):
+    context.application.create_task(coroutine, update=update)
+
+
 async def market_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    flow = context.user_data.get("mm_flow")
+    if not isinstance(flow, dict):
+        return False
+    uid = update.effective_user.id
+    if flow["step"] in ("email", "own_cents", "own_stars") and uid != OWNER_ID:
+        return False
+
+    async def run():
+        async with _USER_LOCKS.setdefault(uid, asyncio.Lock()):
+            try:
+                await _handle_text(update, context)
+            except Exception:
+                logger.exception("market text step failed")
+                await _notify(context, uid, "⚠️ تعذر تنفيذ العملية الآن، حاول بعد قليل.", [_HOME])
+
+    _background(context, update, run())
+    return True
+
+
+async def _handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
     flow = context.user_data.get("mm_flow")
     if not isinstance(flow, dict):
         return False
@@ -350,11 +377,10 @@ async def market_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
             except Exception as exc:
                 logger.warning("market: mailbox login failed (%s)", type(exc).__name__)
         if ok:
-            async with _LOCK:
-                data = _db()
-                data["emails"] = [x for x in data.get("emails", []) if x["address"] != address]
-                data["emails"].append({"address": address, "password": enc(app_password)})
-                _save(data)
+            data = _db()
+            data["emails"] = [x for x in data.get("emails", []) if x["address"] != address]
+            data["emails"].append({"address": address, "password": enc(app_password)})
+            _save(data)
             context.user_data.pop("mm_flow", None)
         await update.effective_chat.send_message(
             "✅ أُضيف الإيميل." if ok else "❌ تعذر الدخول للإيميل. أرسل: email:app_password",
@@ -454,14 +480,13 @@ async def market_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     # نحفظ الجلسة فوراً: إن سجّل البائع خروجه ثم أُعيد تشغيل البوت لا يضيع الحساب
     lid = secrets.token_hex(4)
-    async with _LOCK:
-        data = _db()
-        data["listings"][lid] = {
-            "seller_id": uid, "phone": info["phone"], "price_cents": info["price"],
-            "country": _guess_country(info["phone"]), "session": enc(client.session.save()),
-            "password": enc(password), "status": "pending", "created_at": _now(),
-        }
-        _save(data)
+    data = _db()
+    data["listings"][lid] = {
+        "seller_id": uid, "phone": info["phone"], "price_cents": info["price"],
+        "country": _guess_country(info["phone"]), "session": enc(client.session.save()),
+        "password": enc(password), "status": "pending", "created_at": _now(),
+    }
+    _save(data)
     context.user_data.pop("mm_flow", None)
     await _drop_login(uid)
     await update.effective_chat.send_message(
@@ -718,9 +743,12 @@ async def market_precheckout(update, context):
 async def market_star_paid(update, context):
     payment, uid = update.message.successful_payment, update.effective_user.id
     lid = payment.invoice_payload.split(":")[1]
-    sold = False
-    try:
-        async with _LOCK:
+    async def deliver():
+        sold = False
+        while lid in _BUSY:
+            await asyncio.sleep(0.5)
+        _BUSY.add(lid)
+        try:
             item = _get(lid)
             if item and item["status"] == "listed" and await _ready(update, context, lid, item):
                 item = _update(lid, status="sold", buyer_id=uid, sold_at=_now(), code_after=_now(),
@@ -728,12 +756,16 @@ async def market_star_paid(update, context):
                                paid_stars=payment.total_amount)
                 sold = True
                 await _after_sale(update, context, lid, item)
-    except Exception:
-        logger.exception("market: star purchase failed (%s)", lid)
-    if not sold:
-        await context.bot.refund_star_payment(
-            user_id=uid, telegram_payment_charge_id=payment.telegram_payment_charge_id)
-        await update.message.reply_text("⚠️ تعذر تسليم الرقم، وأُعيدت نجومك.")
+        except Exception:
+            logger.exception("market: star purchase failed (%s)", lid)
+        finally:
+            _BUSY.discard(lid)
+        if not sold:
+            await context.bot.refund_star_payment(
+                user_id=uid, telegram_payment_charge_id=payment.telegram_payment_charge_id)
+            await update.message.reply_text("⚠️ تعذر تسليم الرقم، وأُعيدت نجومك.")
+
+    _background(context, update, deliver())
 
 
 # ==================== أرقام المالك وتعديل الأسعار ====================
@@ -804,8 +836,14 @@ async def _price_text(update, context, flow: dict, text: str):
         await _show(update, "الآن أرسل السعر <b>بالنجوم</b> ⭐:", [("❌ إلغاء", "mm:admin")])
         return
     context.user_data.pop("mm_flow", None)
-    async with _LOCK:
+    key = f"own:{flow['rid']}" if "rid" in flow else flow["lid"]
+    if key in _BUSY:
+        await _show(update, "⏳ توجد عملية جارية على هذا الرقم، حاول بعد قليل.", [_BACK_ADMIN])
+        return
+    _BUSY.add(key)
+    try:
         if "rid" in flow:
+            await _show(update, "⏳ جاري تجهيز الرقم...", [])
             try:
                 result = await _own_publish(context, flow["rid"], flow["cents"], int(text))
             except Exception:
@@ -818,6 +856,8 @@ async def _price_text(update, context, flow: dict, text: str):
                 result = "✅ تم تعديل السعرين."
             else:
                 result = "⚠️ لا يمكن تعديل هذا العرض."
+    finally:
+        _BUSY.discard(key)
     await _show(update, result, [_BACK_ADMIN])
 
 
@@ -977,7 +1017,10 @@ def _pay_seller(lid: str, item: dict) -> int:
 async def market_payout_job(context: ContextTypes.DEFAULT_TYPE):
     for lid in list(_db()["listings"]):
         try:
-            async with _LOCK:
+            if lid in _BUSY:
+                continue
+            _BUSY.add(lid)
+            try:
                 item = _get(lid)
                 age = time.time() - datetime.fromisoformat(item["created_at"]).timestamp()
                 if item["status"] == "pending" and age > PENDING_TTL:
@@ -992,6 +1035,8 @@ async def market_payout_job(context: ContextTypes.DEFAULT_TYPE):
                     continue
                 share = _pay_seller(lid, item)
                 await _notify(context, item["seller_id"], f"✅ أُضيف {_money(share)} إلى رصيدك من بيع حسابك.")
+            finally:
+                _BUSY.discard(lid)
         except Exception:
             logger.exception("market job failed for listing %s", lid)
 
@@ -1007,14 +1052,13 @@ async def _dispute(update, context, lid: str, item: dict):
 
 async def _dispute_text(update, context, lid: str, text: str):
     context.user_data.pop("mm_flow", None)
-    async with _LOCK:
-        item = _get(lid)
-        if not item or item.get("buyer_id") != update.effective_user.id \
-                or item.get("payout") != "paid" or item.get("confirmed"):
-            await _show(update, "⚠️ لا يمكن تسجيل شكوى لهذا الطلب.", [_HOME])
-            return
-        item = _update(lid, dispute_reason=text[:500], disputed_at=_now())
-        await _open_dispute(context, lid, item, "شكوى من المشتري")
+    item = _get(lid)
+    if not item or item.get("buyer_id") != update.effective_user.id \
+            or item.get("payout") != "paid" or item.get("confirmed"):
+        await _show(update, "⚠️ لا يمكن تسجيل شكوى لهذا الطلب.", [_HOME])
+        return
+    item = _update(lid, dispute_reason=text[:500], disputed_at=_now())
+    await _open_dispute(context, lid, item, "شكوى من المشتري")
     await _show(update, "📨 وصلت شكواك للإدارة.", [("📩 فتح الحساب", f"mm:open:{lid}"), _HOME])
 
 
@@ -1181,8 +1225,8 @@ async def market_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _drop_login(uid)
     if action in _OWNER_ACTIONS and uid != OWNER_ID:
         return
-    try:
-        async with _LOCK:
+    async def run():
+        try:
             if action in ("home", "abort"):
                 await _home(update, context)
             elif action == "sell":
@@ -1254,9 +1298,27 @@ async def market_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     if action in ("verify", "withdraw") and item["seller_id"] != uid:
                         return
                     await _ITEM_ACTIONS[action](update, context, arg, item)
-    except Exception:
-        logger.exception("market action %s failed", action)
-        await _notify(context, uid, "⚠️ تعذر تنفيذ العملية الآن، حاول بعد قليل.", [_HOME])
+        except Exception:
+            logger.exception("market action %s failed", action)
+            await _notify(context, uid, "⚠️ تعذر تنفيذ العملية الآن، حاول بعد قليل.", [_HOME])
+
+    if arg and arg in _BUSY:
+        await _notify(context, uid, "⏳ توجد عملية جارية على هذا الرقم، انتظر قليلاً.")
+        return
+    if action not in _SLOW_ACTIONS:
+        await run()
+        return
+    _BUSY.add(arg)
+
+    async def slow():
+        try:
+            # يظهر للعضو فوراً أن طلبه وصل، وتختفي الأزرار فلا يُضغط مرتين
+            await _show(update, "⏳ جاري التنفيذ...", [])
+            await run()
+        finally:
+            _BUSY.discard(arg)
+
+    _background(context, update, slow())
 
 
 __all__ = ["market_router", "market_handle_text", "market_payout_job"]

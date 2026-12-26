@@ -417,6 +417,19 @@ _NAV_BUTTONS = frozenset({
 
 
 async def router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """كل الأزرار تمر من هنا: أي خطوة جديدة تلغي ما قبلها."""
+    user = update.effective_user
+    if not user:
+        await _route(update, context)
+        return
+    before = pending_input_snapshot(context, user.id)
+    try:
+        await _route(update, context)
+    finally:
+        keep_only_new_input(context, user.id, before)
+
+
+async def _route(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query:
         return

@@ -2207,6 +2207,37 @@ _PENDING_INPUT_KEYS = (
 )
 
 
+def pending_input_snapshot(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> dict:
+    """صورة للخطوات التي تنتظر رسالة من العضو."""
+    found = {key: repr(context.user_data[key]) for key in _PENDING_INPUT_KEYS if context.user_data.get(key)}
+    if user_id in PENDING_PURCHASES:
+        found["#purchase"] = repr(PENDING_PURCHASES[user_id])
+    session = SESSIONS.get(user_id)
+    if session is not None and getattr(session, "step", None):
+        found["#session"] = f"{id(session)}:{session.step}"
+    return found
+
+
+def keep_only_new_input(context: ContextTypes.DEFAULT_TYPE, user_id: int, before: dict):
+    """إذا بدأ الزر خطوة جديدة تُلغى كل الخطوات القديمة، فلا تُفهم رسالة العضو على أنها لغيرها."""
+    after = pending_input_snapshot(context, user_id)
+    fresh = {key for key, value in after.items() if before.get(key) != value}
+    if not fresh:
+        return
+    saved = False
+    for key in after.keys() - fresh:
+        if key == "#purchase":
+            PENDING_PURCHASES.pop(user_id, None)
+            saved = True
+        elif key == "#session":
+            SESSIONS.pop(user_id, None)
+            saved = True
+        else:
+            context.user_data.pop(key, None)
+    if saved:
+        save_sessions()
+
+
 def clear_pending_input(context: ContextTypes.DEFAULT_TYPE, user_id: int):
     """يلغي أي خطوة تنتظر رسالة من العضو، حتى لا يلتقط زر قديم رسالة الزر الجديد."""
     clear_edit_state(context)
