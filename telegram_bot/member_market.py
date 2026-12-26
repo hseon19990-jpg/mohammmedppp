@@ -773,8 +773,12 @@ async def _own_publish(context, rid: str, cents: int, stars: int) -> str:
                "country": _guess_country(record["phone"]), "session": enc(record["session"]),
                "password": enc(password), "status": "listed", "created_at": _now(), "listed_at": _now()}
     async with _client(listing) as client:
-        if await _session_count(client) != 1:
-            return "⚠️ يجب أن تكون جلسة البوت هي الوحيدة. اطرد الجلسات الأخرى ثم أعد المحاولة."
+        if not await _session_count(client):
+            return "⚠️ جلسة البوت منتهية على هذا الرقم."
+        # رقم المالك: يطرد البوت كل الجلسات الأخرى بنفسه قبل العرض
+        if not await _kick_others(client):
+            return ("❌ تعذر طرد الجلسات، لم يُنشر الرقم. تيليجرام يمنع الطرد قبل مرور 24 ساعة "
+                    "على دخول البوت.")
         info = await _password_info(client)
         if getattr(info, "has_password", False) and not password:
             return "⚠️ رمز 2FA لهذا الرقم مجهول، لا يمكن عرضه."
