@@ -32,11 +32,14 @@ MIN_PRICE_CENTS = 1         # أصغر وحدة يدعمها رصيد البوت
 MAX_PRICE_CENTS = 100000    # حد أمان فقط
 PENDING_TTL = 3600          # مهلة تسجيل الخروج قبل إلغاء العرض غير المكتمل
 PAGE_SIZE = 20
+OWN_CHECK_TTL = 600         # مدة الاعتماد على فحص رقم المالك في القائمة
+OWN_RECHECK = 3600          # إعادة فحص أرقام المالك المنشورة
+_OWN_CHECKED = {}           # مفتاح الرقم -> (وقت الفحص، بصمة الجلسة والرمز، النتيجة)
 
 _BUSY = set()               # عروض عليها عملية جارية: تمنع بيع/سحب الرقم مرتين
 _USER_LOCKS = {}            # يحفظ ترتيب رسائل العضو الواحد
 # عمليات تتصل بتيليجرام أو الإيميل: تعمل بالخلفية حتى لا يتوقف البوت لباقي الأعضاء
-_SLOW_ACTIONS = {"verify", "withdraw", "buy", "code", "done", "release", "kick"}
+_SLOW_ACTIONS = {"verify", "withdraw", "buy", "code", "done", "release", "kick", "own"}
 _LOGINS = {}                # uid -> {"client", "phone", "hash", "price"}
 _ACTIVE = ("pending", "listed", "returning", "suspended")
 
@@ -686,6 +689,9 @@ async def _ready(update, context, lid: str, item: dict) -> bool:
         health = await _health(client)
         if health == "ok" and getattr(await _password_info(client), "pending_reset_date", None):
             health = "taken"
+        if health == "ok" and item.get("owner_rid") \
+                and await _own_check(client, dec(item.get("password", ""))) == "bad":
+            health = "bad_2fa"
         # قبل تسليم الحساب نطرد كل من فتحه
         if health == "ok" and not await _kick_others(client):
             health = "kick_failed"
@@ -697,13 +703,13 @@ async def _ready(update, context, lid: str, item: dict) -> bool:
         await _show(update, "⚠️ تعذر فحص الحساب الآن. لم يُخصم شيء، حاول بعد قليل.", [_SHOP])
         return False
     if health != "ok":
-        if health == "dead":
+        if health in ("dead", "bad_2fa"):
             _update(lid, status="cancelled", session="", password="")
         else:
             # المجمّد يعود لصاحبه ليسترجعه؛ وغير ذلك يُوقف لمراجعة المالك
             _update(lid, status="returning" if health == "frozen" else "suspended", code_after=_now())
         await _notify(context, item["seller_id"], f"⚠️ أُزيل حسابك <code>{item['phone']}</code> من السوق: "
-                      + {"dead": "محذوف أو محظور.", "frozen": "مجمّد. يمكنك استرجاعه من «عروضي»."}
+                      + {"dead": "محذوف أو محظور.", "bad_2fa": "رمز التحقق المحفوظ لم يعد صحيحاً.", "frozen": "مجمّد. يمكنك استرجاعه من «عروضي»."}
                       .get(health, "لم يعد بيد البوت وحده."))
         await _show(update, "⚠️ هذا الحساب لم يعد صالحاً للبيع. لم يُخصم شيء.", [_SHOP])
         return False
@@ -812,12 +818,84 @@ _BACK_ADMIN = ("🔙 إدارة السوق", "mm:admin")
 def _own_available() -> list:
     used = {v["phone"] for v in _db()["listings"].values() if v["status"] in _ACTIVE}
     return [(rid, r) for rid, r in _load_numbers()["records"].items()
-            if r.get("owner") and r.get("session") and r.get("phone") not in used]
+            if r.get("owner") and r.get("session") and str(r.get("twofa") or "")
+            and r.get("phone") not in used]
+
+
+def _check_error(exc: Exception) -> str:
+    error = f"{type(exc).__name__} {exc}".upper().replace("_", "")
+    bad = ("PASSWORDHASHINVALID", "DEACTIVATED", "PHONENUMBERBANNED", "AUTHKEYUNREGISTERED",
+           "AUTHKEYDUPLICATED", "SESSIONREVOKED", "SESSIONEXPIRED")
+    if any(x in error for x in bad):
+        return "bad"
+    logger.warning("market: owner number check failed (%s)", type(exc).__name__)
+    return "unknown"
+
+
+async def _own_check(client, password: str) -> str:
+    """ok فقط إذا كانت جلسة البوت تعمل ورمز 2FA المحفوظ صحيحاً. bad / unknown خلاف ذلك."""
+    from telethon.password import compute_check
+    from telethon.tl.functions.account import GetPasswordSettingsRequest
+    try:
+        if not password or not await _session_count(client):
+            return "bad"
+        info = await _password_info(client)
+        if not getattr(info, "has_password", False):
+            return "bad"
+        proof = await asyncio.to_thread(compute_check, info, password)
+        await asyncio.wait_for(client(GetPasswordSettingsRequest(password=proof)), timeout=20)
+        return "ok"
+    except Exception as exc:
+        return _check_error(exc)
+
+
+def _own_targets() -> dict:
+    """مفتاح -> (الجلسة المشفرة، رمز 2FA) لأرقام المالك غير المنشورة والمنشورة."""
+    targets = {"r" + rid: (enc(r["session"]), str(r.get("twofa") or "")) for rid, r in _own_available()}
+    for lid, v in _db()["listings"].items():
+        if v.get("owner_rid") and v["status"] == "listed":
+            targets["l" + lid] = (v["session"], dec(v.get("password", "")))
+    return targets
+
+
+def _signature(target: tuple) -> tuple:
+    return dec(target[0]), target[1]
+
+
+def _checked(key: str, target: tuple, ttl: int) -> str:
+    """نتيجة الفحص المحفوظة، أو "" إن لم توجد أو انتهت أو تغيرت بيانات الرقم."""
+    entry = _OWN_CHECKED.get(key)
+    if not entry or time.time() - entry[0] > ttl or entry[1] != _signature(target):
+        return ""
+    return entry[2]
+
+
+async def _own_refresh(targets: dict):
+    """يفحص الأرقام بالتوازي، ويسحب من البيع المنشور الذي فقد جلسته أو رمزه."""
+    limit = asyncio.Semaphore(8)
+
+    async def one(key, target):
+        async with limit:
+            try:
+                async with _client({"session": target[0]}) as client:
+                    result = await _own_check(client, target[1])
+            except Exception as exc:
+                result = _check_error(exc)
+        _OWN_CHECKED[key] = (time.time(), _signature(target), result)
+        if result == "bad" and key[0] == "l" and key[1:] not in _BUSY:
+            item = _get(key[1:])
+            if item and item["status"] == "listed":
+                _update(key[1:], status="cancelled", session="", password="")
+
+    await asyncio.gather(*(one(k, t) for k, t in targets.items()))
 
 
 def _own_items() -> dict:
     """أرقام المالك: غير المنشورة (r...) والمنشورة (l...)."""
-    items = {"r" + rid: (r["phone"], False) for rid, r in _own_available()}
+    targets = _own_targets()
+    # لا يظهر غير المنشور إلا إذا نجح فحص جلسته ورمزه
+    items = {"r" + rid: (r["phone"], False) for rid, r in _own_available()
+             if _checked("r" + rid, targets["r" + rid], 10 ** 9) == "ok"}
     for lid, v in _db()["listings"].items():
         if v.get("owner_rid") and v["status"] == "listed":
             items["l" + lid] = (v["phone"], True)
@@ -826,19 +904,33 @@ def _own_items() -> dict:
 
 async def _own_list(update, context, page: int):
     context.user_data["mm_selected"] = []
+    targets = _own_targets()
+    stale = {k: t for k, t in targets.items() if _checked(k, t, OWN_CHECK_TTL) in ("", "unknown")}
+    if stale:
+        await _show(update, f"⏳ جاري فحص {len(stale)} رقم...", [])
+        await _own_refresh(stale)
+    owned = [r for r in _load_numbers()["records"].values() if r.get("owner")]
+    no_data = sum(1 for r in owned if not r.get("session") or not str(r.get("twofa") or ""))
+    results = [_checked(k, t, 10 ** 9) for k, t in targets.items()]
+    note = ""
+    if no_data or "bad" in results:
+        note += f"\n\n🚫 استُبعد {no_data + results.count('bad')} رقم (بلا جلسة أو بلا رمز تحقق صحيح)."
+    if "unknown" in results:
+        note += f"\n⚠️ تعذر فحص {results.count('unknown')} رقم، حاول لاحقاً."
     countries = {}
     for key, (phone, _) in _own_items().items():
         countries.setdefault(_guess_country(phone), []).append(key)
     names = sorted(countries)
     shown, nav = _paged(names, page, "mm:own")
     rows = [(f"{name} ({len(countries[name])})", f"mm:ownc:{countries[name][0]}") for name in shown]
-    await _show(update, "اختر الدولة:" if names else "📭 لا توجد أرقام متاحة.", rows + nav + [_BACK_ADMIN])
+    await _show(update, ("اختر الدولة:" if names else "📭 لا توجد أرقام متاحة.") + note,
+                rows + nav + [_BACK_ADMIN])
 
 
 async def _own_select(update, context, action: str, key: str):
     items = _own_items()
     if key not in items:
-        await _own_list(update, context, 0)
+        await _show(update, "⚠️ تغيرت القائمة، افتحها من جديد.", [("🌍 الدول", "mm:own:0"), _BACK_ADMIN])
         return
     country = _guess_country(items[key][0])
     keys = [k for k, (phone, _) in items.items() if _guess_country(phone) == country]
@@ -912,15 +1004,15 @@ async def _own_publish(context, rid: str, cents: int, stars: int) -> str:
                "country": _guess_country(record["phone"]), "session": enc(record["session"]),
                "password": enc(password), "status": "listed", "created_at": _now(), "listed_at": _now()}
     async with _client(listing) as client:
-        if not await _session_count(client):
-            return "⚠️ جلسة البوت منتهية على هذا الرقم."
+        check = await _own_check(client, password)
+        if check != "ok":
+            return ("⚠️ تعذر فحص الرقم الآن." if check == "unknown"
+                    else "⚠️ لا توجد جلسة صالحة أو رمز تحقق صحيح لهذا الرقم، لم يُعرض.")
         # رقم المالك: يطرد البوت كل الجلسات الأخرى بنفسه قبل العرض
         if not await _kick_others(client):
             return ("❌ تعذر طرد الجلسات، لم يُنشر الرقم. تيليجرام يمنع الطرد قبل مرور 24 ساعة "
                     "على دخول البوت.")
         info = await _password_info(client)
-        if getattr(info, "has_password", False) and not password:
-            return "⚠️ رمز 2FA لهذا الرقم مجهول، لا يمكن عرضه."
         if await _health(client) != "ok":
             return "⚠️ الحساب محظور أو مجمّد أو تعذر فحصه."
         replaced = await _try_recovery_email(client, password)
@@ -1179,6 +1271,12 @@ def _pay_seller(lid: str, item: dict) -> int:
 
 
 async def market_payout_job(context: ContextTypes.DEFAULT_TYPE):
+    try:
+        due = {k: t for k, t in _own_targets().items()
+               if k[0] == "l" and k[1:] not in _BUSY and not _checked(k, t, OWN_RECHECK)}
+        await _own_refresh(dict(list(due.items())[:10]))
+    except Exception:
+        logger.exception("market: owner numbers recheck failed")
     for lid in list(_db()["listings"]):
         try:
             if lid in _BUSY:
