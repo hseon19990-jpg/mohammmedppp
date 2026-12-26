@@ -351,6 +351,24 @@ def _group(records: dict, owner: bool | None = None, known: bool | None = None) 
     return {rid: r for rid, r in records.items() if _match(r)}
 
 
+def _reset_remaining(rec: dict) -> str:
+    """الوقت المتبقي لإعادة تعيين 2FA."""
+    iso = rec.get("twofa_reset_date")
+    if not iso:
+        return " | لم تبدأ"
+    try:
+        when = datetime.fromisoformat(iso)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return " | موعد غير معروف"
+    secs = int((when - datetime.now(timezone.utc)).total_seconds())
+    if secs <= 0:
+        return " | ✅ انتهت المهلة"
+    days, rest = divmod(secs, 86400)
+    return f" | ⏳ {days}ي {rest // 3600}س"
+
+
 def _countries(subset: dict) -> list:
     counts = {}
     for r in subset.values():
@@ -479,7 +497,8 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         country_name = countries[idx][0]
         rows = sorted(((rid, r) for rid, r in subset.items() if (r.get("country") or "🌍 غير معروفة") == country_name),
                       key=lambda kv: kv[1].get("phone") or "")
-        buttons = [(r.get("phone") or rid, f"numn:{rid}") for rid, r in rows[:200]]
+        buttons = [((r.get("phone") or rid) + ("" if known else _reset_remaining(r)), f"numn:{rid}")
+                   for rid, r in rows[:200]]
         buttons.append(("🔙 رجوع", f"numf:{scope}:{kind}:0"))
         await query.edit_message_text(
             f"📱 *{country_name}* ({len(rows)})\n\nاختر رقماً:",
@@ -511,6 +530,8 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 buttons.append(("🔁 تحديث حالة إعادة التعيين", f"numkick:{rid}"))
             else:
                 buttons.append(("🚪 طرد كل الجلسات وإعادة تعيين 2FA", f"numkick:{rid}"))
+        if rec.get("owner"):
+            buttons.append(("🏷 عرض للبيع", f"mm:ownadd:{rid}"))
         buttons.append(("🔙 رجوع", "numbers_browse"))
         await query.edit_message_text(
             f"📱 *{rec.get('phone')}*\n\n"

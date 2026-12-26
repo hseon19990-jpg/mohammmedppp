@@ -243,7 +243,7 @@ async def tg_lion_type_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if config.get("tg_lion_sessions_visible", True):
         buttons.append(("🔢 أرخص الأرقام", "tg_lion_ses_type"))
     if market_on:
-        buttons.append(("👥 أرقام الأعضاء", "mm:browse:0"))
+        buttons.append(("📲 أرقام التلقائي", "mm:browse:0"))
         buttons.append(("📤 بيع رقم", "mm:home"))
     buttons.append(("🔙 القائمة الرئيسية", "main_menu"))
     await query.edit_message_text(

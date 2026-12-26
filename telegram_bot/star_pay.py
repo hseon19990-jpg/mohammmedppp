@@ -148,6 +148,10 @@ def _parse_payload(payload: str):
 
 # ==================== التحقق قبل الدفع ====================
 async def star_precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.pre_checkout_query.invoice_payload).startswith("mms:"):
+        from telegram_bot.member_market import market_precheckout
+        await market_precheckout(update, context)
+        return
     query = update.pre_checkout_query
     if not str(query.invoice_payload).startswith(_PREFIX):
         await tasks.topup_precheckout(update, context)      # فاتورة شحن عادية
@@ -220,6 +224,10 @@ async def _run_order(kind: str, flow: dict, update: Update, context: ContextType
 
 
 async def star_successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if str(update.message.successful_payment.invoice_payload).startswith("mms:"):
+        from telegram_bot.member_market import market_star_paid
+        await market_star_paid(update, context)
+        return
     payment = update.message.successful_payment
     if not str(payment.invoice_payload).startswith(_PREFIX):
         await tasks.topup_successful_payment(update, context)
