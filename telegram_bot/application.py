@@ -17,6 +17,10 @@ from telegram_bot.ai_help import *
 from telegram_bot.locales import TRANSLATIONS
 
 from telegram_bot.members import restore_leave_checks
+from telegram_bot.owner_release import (
+    owner_release_clear, owner_release_command, owner_release_confirm,
+    owner_release_input, owner_release_menu,
+)
 
 import os as _os
 import logging as _logging
