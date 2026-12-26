@@ -482,9 +482,13 @@ async def _verify(update, context, lid: str, item: dict):
                 await _replace_recovery_email(client, new)
             except Exception as exc:
                 logger.warning("market: recovery email change failed (%s)", type(exc).__name__)
-                await _show(update, "⚠️ تعذر تغيير بريد الاسترداد. حاول مرة أخرى.", retry)
-                return
-            _update(lid, recovery_replaced=True)
+                # بعض الحسابات لا تقبل تغيير البريد: نتخطى الخطوة ونبلغ المالك
+                _update(lid, recovery_kept=True)
+                await _notify(context, OWNER_ID, (
+                    f"⚠️ تعذر تغيير بريد الاسترداد للرقم <code>{item['phone']}</code>، وعُرض وبريد البائع باقٍ عليه.\n"
+                    f"البائع: <code>{item['seller_id']}</code>"), [("🏪 إدارة السوق", "mm:admin")])
+            else:
+                _update(lid, recovery_replaced=True, recovery_kept=False)
         if await _session_count(client) != 1:
             await _show(update, "⚠️ ظهرت جلسة أخرى أثناء التجهيز. أنهِها ثم أعد التحقق.", retry)
             return
