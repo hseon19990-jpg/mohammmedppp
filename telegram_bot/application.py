@@ -1348,6 +1348,8 @@ def main():
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, star_successful_payment))
     app.add_handler(ChatMemberHandler(task_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(task_chat_member, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(CommandHandler("release", owner_release_command))
+    app.add_handler(CallbackQueryHandler(owner_release_confirm, pattern=r"^orel:"))
     app.add_handler(CallbackQueryHandler(router))
     from telegram.ext import TypeHandler
     from telegram_bot.referral_guard import rg_mark_activity
