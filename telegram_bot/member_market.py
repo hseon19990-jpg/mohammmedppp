@@ -315,8 +315,8 @@ async def _sell_start(update, context):
     await _show(update, (
         "💰 أرسل <b>السعر</b> الذي تريد استلامه بالدولار (مثال: <code>0.2</code> أي 20 سنتاً).\n"
         "سيُعرض للمشتري بضعفه.\n\n"
-        "⚠️ بِع حساباً أنشأته أنت فقط. عند استلام البوت له تُمسح كل محادثاته وجهات اتصاله "
-        "نهائياً، حتى لو استرجعته لاحقاً."),
+        "⚠️ بِع حساباً أنشأته أنت فقط. عند بيعه تُمسح كل محادثاته وجهات اتصاله "
+        "نهائياً."),
         [("❌ إلغاء", "mm:abort")])
 
 
@@ -542,9 +542,6 @@ async def _verify(update, context, lid: str, item: dict):
         if await _session_count(client) != 1:
             await _show(update, "⚠️ ظهرت جلسة أخرى أثناء التجهيز. أنهِها ثم أعد التحقق.", retry)
             return
-        if not await _wipe(client):
-            await _show(update, "⚠️ تعذر مسح محادثات الحساب. حاول مرة أخرى.", retry)
-            return
     _update(lid, status="listed", listed_at=_now())
     await _show(update, f"✅ حسابك معروض الآن بسعر <b>{_money(item['price_cents'])}</b>.",
                 [("📋 عروضي", "mm:mine"), _HOME])
@@ -616,16 +613,52 @@ async def _browse(update, context, page: int):
     await _show(update, f"📲 <b>أرقام التلقائي</b>\n\n{_NOTE}\n\n" + ("اختر الدولة:" if names else "📭 لا توجد أرقام حالياً."), rows)
 
 
+def _masked(phone: str) -> str:
+    """يخفي 4 أرقام من الوسط."""
+    start = max(1, (len(phone) - 4) // 2)
+    return phone[:start] + "••••" + phone[start + 4:]
+
+
+def _prices(item: dict) -> str:
+    return f"⭐{buyer_price_stars(item)} | {_money(buyer_price_cents(item))}"
+
+
+def _page_of(update) -> int:
+    parts = update.callback_query.data.split(":")
+    return int(parts[3]) if len(parts) > 3 else 0
+
+
+def _paged(items: list, page: int, base: str):
+    page = min(max(page, 0), max(0, (len(items) - 1) // PAGE_SIZE))
+    nav = []
+    if page:
+        nav.append(("⬅️ السابق", f"{base}:{page - 1}"))
+    if (page + 1) * PAGE_SIZE < len(items):
+        nav.append(("التالي ➡️", f"{base}:{page + 1}"))
+    return items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE], ([nav] if nav else [])
+
+
 async def _country(update, context, lid: str, item: dict):
     same = [(k, v) for k, v in _listed(update.effective_user.id) if v["country"] == item["country"]]
     if not same:
         await _show(update, "⚠️ نفدت أرقام هذه الدولة.", [_SHOP])
         return
-    best, cheapest = same[0]
+    shown, nav = _paged(same, _page_of(update), f"mm:country:{lid}")
+    rows = [(f"{_masked(v['phone'])} — {_prices(v)}", f"mm:view:{k}") for k, v in shown]
+    await _show(update, f"🌍 <b>{item['country']}</b> — المتوفر: {len(same)}\n\nاختر الرقم:",
+                rows + nav + [_SHOP])
+
+
+async def _view(update, context, lid: str, item: dict):
+    if item["status"] != "listed" or item["seller_id"] == update.effective_user.id:
+        await _show(update, "⚠️ هذا الرقم لم يعد متاحاً.", [_SHOP])
+        return
+    stars = buyer_price_stars(item)
     await _show(update, (
-        f"🌍 {cheapest['country']}\n📦 العدد المتوفر: {len(same)}\n"
-        f"💰 السعر: <b>{_money(buyer_price_cents(cheapest))}</b> أو <b>{buyer_price_stars(cheapest)}⭐</b>\n\n{_NOTE}"),
-        [("🛒 شراء بالرصيد", f"mm:buy:{best}"), (f"⭐ شراء بـ {buyer_price_stars(cheapest)} نجمة", f"mm:star:{best}"), _SHOP])
+        f"🌍 {item['country']}\n📱 <code>{_masked(item['phone'])}</code>\n"
+        f"⭐ السعر بالنجوم: <b>{stars}</b>\n💰 السعر بالرصيد: <b>{_money(buyer_price_cents(item))}</b>\n\n{_NOTE}"),
+        [(f"⭐ شراء بـ {stars} نجمة", f"mm:star:{lid}"), ("🛒 شراء بالرصيد", f"mm:buy:{lid}"),
+         ("🔙 رجوع", f"mm:country:{lid}"), _SHOP])
 
 
 async def _buy(update, context, lid: str, item: dict):
@@ -656,8 +689,6 @@ async def _ready(update, context, lid: str, item: dict) -> bool:
         # قبل تسليم الحساب نطرد كل من فتحه
         if health == "ok" and not await _kick_others(client):
             health = "kick_failed"
-        if health == "ok" and not await _wipe(client):
-            health = "unknown"
     if health == "kick_failed":
         await _notify(context, OWNER_ID, f"⚠️ تعذر طرد الجلسات من <code>{item['phone']}</code>، لم يتم البيع.")
         await _show(update, "⚠️ تعذر تجهيز الحساب الآن. لم يُخصم شيء، حاول لاحقاً.", [_SHOP])
@@ -703,6 +734,12 @@ async def _charge_and_deliver(update, context, lid: str, item: dict, price: int)
 
 
 async def _after_sale(update, context, lid: str, item: dict):
+    # المسح هنا فقط (بعد البيع وقبل طلب الكود). فشله لا يوقف التسليم
+    try:
+        async with _client(item) as client:
+            await _wipe(client)
+    except Exception as exc:
+        logger.warning("market: wipe after sale failed (%s)", type(exc).__name__)
     if item.get("owner_rid"):
         numbers = _load_numbers()
         if numbers["records"].pop(item["owner_rid"], None) is not None:
@@ -778,20 +815,90 @@ def _own_available() -> list:
             if r.get("owner") and r.get("session") and r.get("phone") not in used]
 
 
+def _own_items() -> dict:
+    """أرقام المالك: غير المنشورة (r...) والمنشورة (l...)."""
+    items = {"r" + rid: (r["phone"], False) for rid, r in _own_available()}
+    for lid, v in _db()["listings"].items():
+        if v.get("owner_rid") and v["status"] == "listed":
+            items["l" + lid] = (v["phone"], True)
+    return items
+
+
 async def _own_list(update, context, page: int):
-    items = _own_available()
-    page = min(max(page, 0), max(0, (len(items) - 1) // PAGE_SIZE))
-    rows = [(r["phone"], f"mm:ownadd:{rid}") for rid, r in items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
-    if page:
-        rows.append(("⬅️ السابق", f"mm:own:{page - 1}"))
-    if (page + 1) * PAGE_SIZE < len(items):
-        rows.append(("التالي ➡️", f"mm:own:{page + 1}"))
-    await _show(update, "اختر رقماً من أرقامك:" if items else "📭 لا توجد أرقام متاحة.", rows + [_BACK_ADMIN])
+    context.user_data["mm_selected"] = []
+    countries = {}
+    for key, (phone, _) in _own_items().items():
+        countries.setdefault(_guess_country(phone), []).append(key)
+    names = sorted(countries)
+    shown, nav = _paged(names, page, "mm:own")
+    rows = [(f"{name} ({len(countries[name])})", f"mm:ownc:{countries[name][0]}") for name in shown]
+    await _show(update, "اختر الدولة:" if names else "📭 لا توجد أرقام متاحة.", rows + nav + [_BACK_ADMIN])
+
+
+async def _own_select(update, context, action: str, key: str):
+    items = _own_items()
+    if key not in items:
+        await _own_list(update, context, 0)
+        return
+    country = _guess_country(items[key][0])
+    keys = [k for k, (phone, _) in items.items() if _guess_country(phone) == country]
+    selected = [k for k in context.user_data.get("mm_selected", []) if k in keys]
+    page = _page_of(update)
+    if action == "ownsel":
+        selected = [k for k in selected if k != key] if key in selected else selected + [key]
+        page = keys.index(key) // PAGE_SIZE
+    elif action == "ownall":
+        selected = [] if len(selected) == len(keys) else list(keys)
+    context.user_data["mm_selected"] = selected
+    shown, nav = _paged(keys, page, f"mm:ownc:{key}")
+    rows = [(f"{'✅' if k in selected else '▫️'} {items[k][0]}{' 🟢' if items[k][1] else ''}", f"mm:ownsel:{k}")
+            for k in shown]
+    rows.append(("إلغاء تحديد الكل" if len(selected) == len(keys) else f"✅ تحديد الكل ({len(keys)})",
+                 f"mm:ownall:{key}"))
+    if selected:
+        rows.append((f"💰 حدد السعر للمحدد ({len(selected)})", "mm:ownprice"))
+    await _show(update, f"🌍 <b>{country}</b>\nحدد الأرقام (🟢 = منشور، سيتغير سعره):",
+                rows + nav + [("🔙 الدول", "mm:own:0"), _BACK_ADMIN])
+
+
+async def _own_bulk(context, keys: list, cents: int, stars: int) -> str:
+    published = repriced = 0
+    failed = []
+    for key in keys:
+        kind, ident = key[0], key[1:]
+        busy = ident if kind == "l" else f"own:{ident}"
+        if busy in _BUSY:
+            failed.append("رقم عليه عملية جارية")
+            continue
+        _BUSY.add(busy)
+        try:
+            if kind == "l":
+                item = _get(ident)
+                if item and item["status"] == "listed":
+                    _update(ident, display_cents=cents, display_stars=stars)
+                    repriced += 1
+                continue
+            phone = dict(_own_available()).get(ident, {}).get("phone", ident)
+            try:
+                result = await _own_publish(context, ident, cents, stars)
+            except Exception:
+                logger.exception("market: owner bulk publish failed")
+                result = "⚠️ تعذر النشر"
+            if result.startswith("✅"):
+                published += 1
+            else:
+                failed.append(f"{phone}: {result}")
+        finally:
+            _BUSY.discard(busy)
+    text = f"✅ نُشر: {published}\n✏️ تغير سعره: {repriced}"
+    if failed:
+        text += f"\n❌ لم يتم: {len(failed)}\n" + "\n".join(html.escape(x) for x in failed[:10])
+    return text
 
 
 async def _ask_price(update, context, **target):
     context.user_data["mm_flow"] = {"step": "own_cents", **target}
-    note = "\n\n⚠️ عند النشر تُمسح كل محادثات الرقم وجهات اتصاله نهائياً." if "rid" in target else ""
+    note = "\n\n⚠️ عند البيع تُمسح كل محادثات الرقم وجهات اتصاله نهائياً." if "lid" not in target else ""
     await _show(update, "أرسل السعر <b>بالسنت</b> (مثال: 40):" + note, [("❌ إلغاء", "mm:admin")])
 
 
@@ -816,8 +923,6 @@ async def _own_publish(context, rid: str, cents: int, stars: int) -> str:
             return "⚠️ رمز 2FA لهذا الرقم مجهول، لا يمكن عرضه."
         if await _health(client) != "ok":
             return "⚠️ الحساب محظور أو مجمّد أو تعذر فحصه."
-        if not await _wipe(client):
-            return "⚠️ تعذر مسح المحادثات، لم يُنشر الرقم."
         replaced = await _try_recovery_email(client, password)
         listing["recovery_replaced"] = replaced
         listing["recovery_kept"] = bool(getattr(info, "has_recovery", False)) and not replaced
@@ -836,6 +941,11 @@ async def _price_text(update, context, flow: dict, text: str):
         await _show(update, "الآن أرسل السعر <b>بالنجوم</b> ⭐:", [("❌ إلغاء", "mm:admin")])
         return
     context.user_data.pop("mm_flow", None)
+    if "keys" in flow:
+        context.user_data.pop("mm_selected", None)
+        await _show(update, f"⏳ جاري تجهيز {len(flow['keys'])} رقم...", [])
+        await _show(update, await _own_bulk(context, flow["keys"], flow["cents"], int(text)), [_BACK_ADMIN])
+        return
     key = f"own:{flow['rid']}" if "rid" in flow else flow["lid"]
     if key in _BUSY:
         await _show(update, "⏳ توجد عملية جارية على هذا الرقم، حاول بعد قليل.", [_BACK_ADMIN])
@@ -875,19 +985,73 @@ async def _code(update, context, lid: str, item: dict):
     if not _may_access(uid, item):
         return
     buyer = item["status"] == "sold"
-    async with _client(item) as client:
-        if not await _session_count(client):
-            await _access_screen(update, lid, item, "⚠️ جلسة البوت انتهت، تواصل مع الدعم.", buyer)
-            return
-        messages = await asyncio.wait_for(client.get_messages(777000, limit=1), timeout=20)
+    health, code = "", ""
+    try:
+        async with _client(item) as client:
+            if await _session_count(client):
+                messages = await asyncio.wait_for(client.get_messages(777000, limit=1), timeout=20)
+                if messages and messages[0].date >= datetime.fromisoformat(item["code_after"]) - timedelta(minutes=1):
+                    match = re.search(r"\b(\d{5,6})\b", messages[0].message or "")
+                    code = match.group(1) if match else ""
+            if not code:
+                health = await _health(client)
+    except Exception as exc:
+        error = f"{type(exc).__name__} {exc}".upper().replace("_", "")
+        if any(x in error for x in ("DEACTIVATED", "PHONENUMBERBANNED", "AUTHKEYUNREGISTERED", "SESSIONREVOKED")):
+            health = "dead"
+        logger.warning("market: code fetch failed (%s)", type(exc).__name__)
+    if code:
+        item = _update(lid, code_sent=True)
+        password = dec(item.get("password", ""))
+        await _access_screen(update, lid, item, (
+            f"🔢 كود الدخول: <code>{code}</code>\n"
+            f"🔐 رمز التحقق: <code>{html.escape(password) or 'لا يوجد'}</code>"), buyer)
+        return
     note = "📭 لم يصل كود بعد. اطلبه من تيليجرام ثم اضغط مرة أخرى."
-    if messages and messages[0].date >= datetime.fromisoformat(item["code_after"]) - timedelta(minutes=1):
-        match = re.search(r"\b(\d{5,6})\b", messages[0].message or "")
-        if match:
-            password = dec(item.get("password", ""))
-            note = (f"🔢 كود الدخول: <code>{match.group(1)}</code>\n"
-                    f"🔐 رمز التحقق: <code>{html.escape(password) or 'لا يوجد'}</code>")
+    if health in ("dead", "frozen"):
+        # يُلغى فقط إن لم يستلم المشتري أي كود (وإلا قد يكون هو من أنهى جلسة البوت)
+        if buyer and not item.get("code_sent") and not item.get("confirmed"):
+            await _cancel_sale(update, context, lid, item, dead=health == "dead")
+            return
+        note = "⚠️ جلسة البوت انتهت أو الحساب محظور، تواصل مع الدعم."
     await _access_screen(update, lid, item, note, buyer)
+
+
+async def _refund_sale(context, lid: str, item: dict):
+    """يعيد المال للمشتري ويخصم من البائع ما وصله."""
+    paid_out = item.get("payout") in ("paid", "disputed")
+    _update(lid, payout="refunded")  # أولاً، حتى لا يُرجع مرتين
+    share = item["price_cents"]
+    if paid_out and share:
+        seller = get_user(item["seller_id"])
+        seller["balance"] = cents_to_money(money_to_cents(seller.get("balance", 0)) - share)
+        add_transaction(seller, "market_reversal", cents_to_money(share), f"إلغاء بيع في السوق: عرض {lid}")
+        save_user(item["seller_id"], seller)
+        await _notify(context, item["seller_id"], f"❌ أُلغي البيع وخُصم {_money(share)} من رصيدك.")
+    if item.get("star_charge"):
+        await context.bot.refund_star_payment(
+            user_id=item["buyer_id"], telegram_payment_charge_id=item["star_charge"])
+        await _notify(context, item["buyer_id"], "↩️ أُعيدت نجومك.")
+        return
+    price = item["paid_cents"]
+    user_data = get_user(item["buyer_id"])
+    _tg_lion_restore_balances(user_data, price, item["regular_cents"], item["admin_cents"])
+    add_transaction(user_data, "refund", cents_to_money(price), f"استرجاع سوق الأعضاء: عرض {lid}")
+    save_user(item["buyer_id"], user_data)
+    await _notify(context, item["buyer_id"], f"↩️ أُعيد {_money(price)} إلى رصيدك.")
+
+
+async def _cancel_sale(update, context, lid: str, item: dict, dead: bool):
+    await _refund_sale(context, lid, item)
+    # إن بقيت جلسة البوت يعود الحساب لصاحبه ليسترجعه من «عروضي»
+    fields = {"status": "cancelled", "session": "", "password": ""} if dead \
+        else {"status": "returning", "code_after": _now()}
+    _update(lid, auto_cancel=True, **fields)
+    text = f"⚠️ الرقم <code>{item['phone']}</code> محظور أو انتهت جلسة البوت، فأُلغيت العملية."
+    await _notify(context, OWNER_ID, text + ("\nجلسة البوت منتهية." if dead else ""))
+    if item["seller_id"] != OWNER_ID:
+        await _notify(context, item["seller_id"], text + ("" if dead else " يمكنك استرجاعه من «عروضي»."))
+    await _show(update, "❌ الحساب محظور أو انتهت جلسة البوت، فأُلغيت العملية وأُعيد ما دفعته.", [_SHOP])
 
 
 async def _logged_in(update, context, lid: str, item: dict):
@@ -1070,25 +1234,7 @@ async def _resolve(update, context, lid: str, item: dict, refund: bool):
         _update(lid, payout="paid")
         await _show(update, "✅ رُفضت الشكوى.", [])
         return
-    _update(lid, payout="refunded")
-    # المبلغ وصل البائع فوراً فنخصمه منه (قد يصبح رصيده سالباً)
-    share = item["price_cents"]
-    seller = get_user(item["seller_id"])
-    seller["balance"] = cents_to_money(money_to_cents(seller.get("balance", 0)) - share)
-    add_transaction(seller, "market_reversal", cents_to_money(share), f"إلغاء بيع في السوق: عرض {lid}")
-    save_user(item["seller_id"], seller)
-    if item.get("star_charge"):
-        await context.bot.refund_star_payment(
-            user_id=item["buyer_id"], telegram_payment_charge_id=item["star_charge"])
-        await _show(update, "✅ أُعيدت النجوم للمشتري.", [])
-        return
-    price = item["paid_cents"]
-    user_data = get_user(item["buyer_id"])
-    _tg_lion_restore_balances(user_data, price, item["regular_cents"], item["admin_cents"])
-    add_transaction(user_data, "refund", cents_to_money(price), f"استرجاع سوق الأعضاء: عرض {lid}")
-    save_user(item["buyer_id"], user_data)
-    await _notify(context, item["buyer_id"], f"↩️ أُعيد {_money(price)} إلى رصيدك.")
-    await _notify(context, item["seller_id"], f"❌ قررت الإدارة إرجاع المبلغ للمشتري، وخُصم {_money(share)} من رصيدك.")
+    await _refund_sale(context, lid, item)
     await _show(update, "✅ أُعيد المبلغ للمشتري.", [])
 
 
@@ -1168,7 +1314,7 @@ async def _case(update, context, lid: str, item: dict):
     rows = []
     if payout == "disputed":
         rows = [("↩️ أرجِع المبلغ للمشتري", f"mm:ask:{lid}"), ("✅ ارفض الشكوى", f"mm:pay:{lid}")]
-    elif payout == "refunded" and not item.get("star_charge"):
+    elif payout == "refunded" and not item.get("star_charge") and not item.get("auto_cancel"):
         balance = spendable_balance_cents(get_user(item["buyer_id"]))
         text += f"\n💳 رصيد المشتري الآن: {_money(balance)}"
         rows = [("💰 استعادة المبلغ من المشتري", f"mm:takeask:{lid}")]
@@ -1189,7 +1335,7 @@ async def _refund_log(update, context):
 
 async def _take_back(update, context, lid: str, item: dict):
     """يعكس إرجاعاً تم بالخطأ: يخصم من المشتري (ولو صار رصيده سالباً) ويعيد للبائع حصته."""
-    if item.get("payout") != "refunded" or item.get("star_charge"):
+    if item.get("payout") != "refunded" or item.get("star_charge") or item.get("auto_cancel"):
         await _show(update, "ℹ️ لا يمكن تنفيذ الاستعادة لهذه العملية.", [_BACK_ADMIN])
         return
     _update(lid, payout="paid", reversed_at=_now())  # أولاً، حتى لا يُخصم مرتين
@@ -1209,8 +1355,8 @@ async def _take_back(update, context, lid: str, item: dict):
 
 
 # ==================== الموزّع ====================
-_OWNER_ACTIONS = {"admin", "toggle", "suspend", "ban", "refund", "pay", "email", "own", "ownadd", "edit", "case", "ask", "log", "takeask", "take", "kick"}
-_ITEM_ACTIONS = {"verify": _verify, "withdraw": _withdraw, "country": _country, "buy": _buy,
+_OWNER_ACTIONS = {"admin", "toggle", "suspend", "ban", "refund", "pay", "email", "own", "ownc", "ownsel", "ownall", "ownprice", "edit", "case", "ask", "log", "takeask", "take", "kick"}
+_ITEM_ACTIONS = {"verify": _verify, "withdraw": _withdraw, "country": _country, "view": _view, "buy": _buy,
                  "code": _code, "done": _logged_in, "stay": _stay, "release": _release,
                  "dispute": _dispute, "star": _star_invoice}
 
@@ -1245,8 +1391,14 @@ async def market_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await _refund_log(update, context)
             elif action == "own":
                 await _own_list(update, context, int(arg or 0))
-            elif action == "ownadd":
-                await _ask_price(update, context, rid=arg)
+            elif action in ("ownc", "ownsel", "ownall"):
+                await _own_select(update, context, action, arg)
+            elif action == "ownprice":
+                keys = context.user_data.get("mm_selected", [])
+                if keys:
+                    await _ask_price(update, context, keys=list(keys))
+                else:
+                    await _own_list(update, context, 0)
             elif action == "edit":
                 await _ask_price(update, context, lid=arg)
             elif action == "admin":
