@@ -1,6 +1,7 @@
 """سوق الأعضاء: عضو يعرض حسابه للبيع وعضو آخر يشتريه من البوت.
 
-قاعدة أمان أساسية: البوت لا يطرد أي جهاز من حساب البائع أبداً. البائع هو من
+قاعدة أمان أساسية: البوت لا يطرد أي جهاز من حساب البائع عند عرضه (الطرد فقط بعد قبول
+العرض: عند البيع، أو بزر المالك على عرض منشور). البائع هو من
 يسجّل الخروج من أجهزته، ولا يُعرض الحساب إلا إذا كانت جلسة البوت هي الوحيدة.
 فمن أخذ كود ضحية لا يستطيع إخراج الضحية من حسابها عبر البوت.
 
@@ -143,6 +144,19 @@ async def _session_count(client) -> int:
         return 0
     result = await asyncio.wait_for(client(GetAuthorizationsRequest()), timeout=20)
     return len(result.authorizations)
+
+
+async def _kick_others(client) -> bool:
+    """يطرد كل الجلسات عدا جلسة البوت. True فقط إذا صارت هي الوحيدة.
+    تيليجرام يمنع الطرد من جلسة عمرها أقل من 24 ساعة."""
+    from telethon.tl.functions.auth import ResetAuthorizationsRequest
+    if await _session_count(client) == 1:
+        return True
+    try:
+        await asyncio.wait_for(client(ResetAuthorizationsRequest()), timeout=20)
+    except Exception as exc:
+        logger.warning("market: kick failed (%s)", type(exc).__name__)
+    return await _session_count(client) == 1
 
 
 async def _password_info(client):
@@ -612,11 +626,17 @@ async def _ready(update, context, lid: str, item: dict) -> bool:
     # نفحص الحساب قبل أخذ المال
     async with _client(item) as client:
         health = await _health(client)
-        if health == "ok" and (await _session_count(client) != 1 or
-                               getattr(await _password_info(client), "pending_reset_date", None)):
+        if health == "ok" and getattr(await _password_info(client), "pending_reset_date", None):
             health = "taken"
+        # قبل تسليم الحساب نطرد كل من فتحه
+        if health == "ok" and not await _kick_others(client):
+            health = "kick_failed"
         if health == "ok" and not await _wipe(client):
             health = "unknown"
+    if health == "kick_failed":
+        await _notify(context, OWNER_ID, f"⚠️ تعذر طرد الجلسات من <code>{item['phone']}</code>، لم يتم البيع.")
+        await _show(update, "⚠️ تعذر تجهيز الحساب الآن. لم يُخصم شيء، حاول لاحقاً.", [_SHOP])
+        return False
     if health == "unknown":
         await _show(update, "⚠️ تعذر فحص الحساب الآن. لم يُخصم شيء، حاول بعد قليل.", [_SHOP])
         return False
@@ -1035,6 +1055,8 @@ async def _admin(update, context):
         rows.append([(f"{mark} {item['phone']}", f"mm:suspend:{lid}"),
                      (("🚫 حظر البائع" if item["seller_id"] not in data["banned"] else "✅ فك الحظر"),
                       f"mm:ban:{lid}")])
+        if item["status"] == "listed":
+            rows.append((f"🚪 طرد الجلسات من {item['phone']}", f"mm:kick:{lid}"))
     for lid in disputes[-10:]:
         rows.append((f"⚠️ طعن: {data['listings'][lid]['phone']}", f"mm:case:{lid}"))
     rows.append(("🧾 سجل المبالغ المُرجعة", "mm:log"))
@@ -1044,6 +1066,23 @@ async def _admin(update, context):
     rows.append((f"📧 إيميلات الاسترداد ({len(data.get('emails', []))})", "mm:email"))
     rows.append(("🔙 إعدادات المالك", "owner_panel"))
     await _show(update, "🏪 <b>إدارة سوق الأعضاء</b>\nاضغط الرقم لإيقافه أو تشغيله.", rows)
+
+
+async def _owner_kick(update, context, lid: str, item: dict):
+    # للمعروض فقط: المباع والمسترجَع فيهما صاحب الحساب نفسه
+    if item["status"] != "listed":
+        await _show(update, "⚠️ الطرد متاح للأرقام المعروضة فقط.", [_BACK_ADMIN])
+        return
+    async with _client(item) as client:
+        if not await _session_count(client):
+            text = "⚠️ جلسة البوت منتهية على هذا الرقم."
+        else:
+            before = await _session_count(client)
+            if await _kick_others(client):
+                text = "✅ لا توجد جلسات أخرى." if before == 1 else f"✅ طُردت {before - 1} جلسة، وبقي البوت وحده."
+            else:
+                text = "❌ تعذر الطرد. تيليجرام يمنعه قبل مرور 24 ساعة على دخول البوت."
+    await _show(update, f"📱 <code>{item['phone']}</code>\n{text}", [_BACK_ADMIN])
 
 
 # ==================== تفاصيل الطعن وسجل الإرجاع ====================
@@ -1122,7 +1161,7 @@ async def _take_back(update, context, lid: str, item: dict):
 
 
 # ==================== الموزّع ====================
-_OWNER_ACTIONS = {"admin", "toggle", "suspend", "ban", "refund", "pay", "email", "own", "ownadd", "edit", "case", "ask", "log", "takeask", "take"}
+_OWNER_ACTIONS = {"admin", "toggle", "suspend", "ban", "refund", "pay", "email", "own", "ownadd", "edit", "case", "ask", "log", "takeask", "take", "kick"}
 _ITEM_ACTIONS = {"verify": _verify, "withdraw": _withdraw, "country": _country, "buy": _buy,
                  "code": _code, "done": _logged_in, "stay": _stay, "release": _release,
                  "dispute": _dispute, "star": _star_invoice}
@@ -1176,6 +1215,8 @@ async def market_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 elif action == "open":
                     if _may_access(uid, item):
                         await _access_screen(update, arg, item, buyer=item["status"] == "sold")
+                elif action == "kick":
+                    await _owner_kick(update, context, arg, item)
                 elif action == "case":
                     await _case(update, context, arg, item)
                 elif action in ("ask", "takeask"):
