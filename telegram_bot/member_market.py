@@ -483,9 +483,8 @@ async def _verify(update, context, lid: str, item: dict):
             }.get(health, "⚠️ تعذر فحص الحساب، حاول بعد قليل."), retry)
             return
         info = await _password_info(client)
-        if getattr(info, "login_email_pattern", None):
-            await _show(update, "⚠️ الحساب مربوط ببريد لتسجيل الدخول. احذفه ثم أعد التحقق.", retry)
-            return
+        # لا يمنع أي بريد العرض؛ نسجله فقط ليظهر في تفاصيل الطعن
+        _update(lid, login_email_kept=bool(getattr(info, "login_email_pattern", None)))
         has_recovery = getattr(info, "has_recovery", False)
         old = dec(item.get("password", ""))
         new = secrets.token_urlsafe(9)
@@ -754,8 +753,6 @@ async def _own_publish(context, rid: str, cents: int, stars: int) -> str:
         info = await _password_info(client)
         if getattr(info, "has_password", False) and not password:
             return "⚠️ رمز 2FA لهذا الرقم مجهول، لا يمكن عرضه."
-        if getattr(info, "login_email_pattern", None):
-            return "⚠️ على الحساب بريد دخول. احذفه أولاً."
         if await _health(client) != "ok":
             return "⚠️ الحساب محظور أو مجمّد أو تعذر فحصه."
         if not await _wipe(client):
@@ -1074,7 +1071,8 @@ async def _case(update, context, lid: str, item: dict):
             f"🕒 وقت الشراء: {str(item.get('sold_at', ''))[:16]} UTC\n"
             f"📝 سبب الطعن: {html.escape(item.get('dispute_reason') or 'غير مسجل')}\n"
             f"الحالة: {state}"
-            + ("\n⚠️ بريد الاسترداد القديم باقٍ على الحساب." if item.get("recovery_kept") else ""))
+            + ("\n⚠️ بريد الاسترداد القديم باقٍ على الحساب." if item.get("recovery_kept") else "")
+            + ("\n⚠️ على الحساب بريد دخول يخص البائع." if item.get("login_email_kept") else ""))
     rows = []
     if payout == "disputed":
         rows = [("↩️ أرجِع المبلغ للمشتري", f"mm:ask:{lid}"), ("✅ ارفض الشكوى", f"mm:pay:{lid}")]
