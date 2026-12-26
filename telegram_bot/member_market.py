@@ -291,6 +291,9 @@ async def market_handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
     text = (update.message.text or "").strip()
     cancel = [("❌ إلغاء", "mm:abort")]
     step = flow["step"]
+    if step == "why":
+        await _dispute_text(update, context, flow["lid"], text)
+        return True
     if step in ("own_cents", "own_stars"):
         if uid != OWNER_ID:
             return False
@@ -914,12 +917,13 @@ async def _notify(context, chat_id: int, text: str, rows: list = None):
 
 
 async def _open_dispute(context, lid: str, item: dict, why: str):
-    _update(lid, payout="disputed")
+    item = _update(lid, payout="disputed")
     await _notify(context, OWNER_ID, (
+        f"📝 سبب الطعن: {html.escape(item.get('dispute_reason') or why)}\n\n"
         f"⚠️ <b>نزاع في سوق الأعضاء</b> — {why}\n\n"
         f"📱 <code>{item['phone']}</code> — دفع المشتري {_money(item['paid_cents'])}\n"
         f"البائع: <code>{item['seller_id']}</code>\nالمشتري: <code>{item['buyer_id']}</code>"),
-        [("↩️ أرجِع المبلغ للمشتري", f"mm:refund:{lid}"), ("✅ ارفض الشكوى", f"mm:pay:{lid}")])
+        [("📄 عرض التفاصيل والقرار", f"mm:case:{lid}")])
 
 
 def _pay_seller(lid: str, item: dict) -> int:
@@ -964,9 +968,21 @@ async def _dispute(update, context, lid: str, item: dict):
             or item.get("confirmed"):
         await _show(update, "⚠️ لا يمكن تسجيل شكوى لهذا الطلب.", [_HOME])
         return
-    await _open_dispute(context, lid, item, "شكوى من المشتري")
-    await _show(update, "📨 وصلت شكواك للإدارة.",
-                [("📩 فتح الحساب", f"mm:open:{lid}"), _HOME])
+    context.user_data["mm_flow"] = {"step": "why", "lid": lid}
+    await _show(update, "✍️ اكتب مشكلتك بالتفصيل في رسالة واحدة:", [("❌ إلغاء", f"mm:open:{lid}")])
+
+
+async def _dispute_text(update, context, lid: str, text: str):
+    context.user_data.pop("mm_flow", None)
+    async with _LOCK:
+        item = _get(lid)
+        if not item or item.get("buyer_id") != update.effective_user.id \
+                or item.get("payout") != "paid" or item.get("confirmed"):
+            await _show(update, "⚠️ لا يمكن تسجيل شكوى لهذا الطلب.", [_HOME])
+            return
+        item = _update(lid, dispute_reason=text[:500], disputed_at=_now())
+        await _open_dispute(context, lid, item, "شكوى من المشتري")
+    await _show(update, "📨 وصلت شكواك للإدارة.", [("📩 فتح الحساب", f"mm:open:{lid}"), _HOME])
 
 
 async def _resolve(update, context, lid: str, item: dict, refund: bool):
@@ -1011,7 +1027,8 @@ async def _admin(update, context):
                      (("🚫 حظر البائع" if item["seller_id"] not in data["banned"] else "✅ فك الحظر"),
                       f"mm:ban:{lid}")])
     for lid in disputes[-10:]:
-        rows.append([(f"↩️ للمشتري {lid}", f"mm:refund:{lid}"), (f"✅ ارفض {lid}", f"mm:pay:{lid}")])
+        rows.append((f"⚠️ طعن: {data['listings'][lid]['phone']}", f"mm:case:{lid}"))
+    rows.append(("🧾 سجل المبالغ المُرجعة", "mm:log"))
     for lid, item in live[-20:]:
         rows.append((f"✏️ {item['phone']} — {_money(buyer_price_cents(item))} | {buyer_price_stars(item)}⭐", f"mm:edit:{lid}"))
     rows.append(("➕ اعرض رقماً من أرقامي", "mm:own:0"))
@@ -1020,8 +1037,81 @@ async def _admin(update, context):
     await _show(update, "🏪 <b>إدارة سوق الأعضاء</b>\nاضغط الرقم لإيقافه أو تشغيله.", rows)
 
 
+# ==================== تفاصيل الطعن وسجل الإرجاع ====================
+async def _who(context, uid: int) -> str:
+    try:
+        chat = await context.bot.get_chat(uid)
+        name = html.escape(chat.full_name or "") + (f" @{chat.username}" if chat.username else "")
+    except Exception:
+        name = ""
+    return f'<a href="tg://user?id={uid}">{name.strip() or "فتح الملف"}</a> (<code>{uid}</code>)'
+
+
+def _paid_text(item: dict) -> str:
+    return f"{item['paid_stars']}⭐" if item.get("paid_stars") else _money(item.get("paid_cents", 0))
+
+
+async def _case(update, context, lid: str, item: dict):
+    if not item.get("buyer_id"):
+        await _show(update, "⚠️ لا يوجد مشترٍ لهذا العرض.", [_BACK_ADMIN])
+        return
+    payout = item.get("payout")
+    state = {"disputed": "⚠️ طعن بانتظار قرارك", "refunded": "↩️ أُرجع المبلغ للمشتري",
+             "paid": "✅ البيع قائم"}.get(payout, str(payout))
+    if item.get("reversed_at"):
+        state += f" (استعدت المبلغ منه في {item['reversed_at'][:16]})"
+    text = (f"📄 <b>تفاصيل العملية</b>\n\n📱 <code>{item['phone']}</code>\n"
+            f"👤 المشتري: {await _who(context, item['buyer_id'])}\n"
+            f"🏷 البائع: {await _who(context, item['seller_id'])}\n"
+            f"💰 دفع المشتري: {_paid_text(item)}\n"
+            f"🕒 وقت الشراء: {str(item.get('sold_at', ''))[:16]} UTC\n"
+            f"📝 سبب الطعن: {html.escape(item.get('dispute_reason') or 'غير مسجل')}\n"
+            f"الحالة: {state}")
+    rows = []
+    if payout == "disputed":
+        rows = [("↩️ أرجِع المبلغ للمشتري", f"mm:ask:{lid}"), ("✅ ارفض الشكوى", f"mm:pay:{lid}")]
+    elif payout == "refunded" and not item.get("star_charge"):
+        balance = spendable_balance_cents(get_user(item["buyer_id"]))
+        text += f"\n💳 رصيد المشتري الآن: {_money(balance)}"
+        rows = [("💰 استعادة المبلغ من المشتري", f"mm:takeask:{lid}")]
+    elif item.get("star_charge"):
+        text += "\n\nالدفع كان بالنجوم، ولا يمكن سحبها من المشتري بعد إرجاعها."
+    await _show(update, text, rows + [("🧾 السجل", "mm:log"), _BACK_ADMIN])
+
+
+async def _refund_log(update, context):
+    items = [(k, v) for k, v in _db()["listings"].items()
+             if v.get("payout") == "refunded" or v.get("reversed_at")]
+    items.sort(key=lambda kv: kv[1].get("sold_at", ""))
+    rows = [(f"{'✅' if v.get('reversed_at') else '↩️'} {v['phone']} — {_paid_text(v)} — {v['buyer_id']}",
+             f"mm:case:{k}") for k, v in items[-30:]]
+    await _show(update, "🧾 <b>المبالغ المُرجعة</b>\n↩️ أُرجع، ✅ استعدته" if rows else "📭 لا توجد مبالغ مُرجعة.",
+                rows + [_BACK_ADMIN])
+
+
+async def _take_back(update, context, lid: str, item: dict):
+    """يعكس إرجاعاً تم بالخطأ: يخصم من المشتري (ولو صار رصيده سالباً) ويعيد للبائع حصته."""
+    if item.get("payout") != "refunded" or item.get("star_charge"):
+        await _show(update, "ℹ️ لا يمكن تنفيذ الاستعادة لهذه العملية.", [_BACK_ADMIN])
+        return
+    _update(lid, payout="paid", reversed_at=_now())  # أولاً، حتى لا يُخصم مرتين
+    for uid, cents, kind in ((item["buyer_id"], -item["paid_cents"], "market_reversal"),
+                             (item["seller_id"], item["price_cents"], "market_sale")):
+        if not cents:
+            continue
+        user = get_user(uid)
+        user["balance"] = cents_to_money(money_to_cents(user.get("balance", 0)) + cents)
+        add_transaction(user, kind, cents_to_money(abs(cents)), f"تصحيح إرجاع خاطئ: عرض {lid}")
+        save_user(uid, user)
+    await _notify(context, item["buyer_id"],
+                  f"ℹ️ خُصم {_money(item['paid_cents'])} من رصيدك: أُرجع لك سابقاً بالخطأ عن {item['phone']}.")
+    if item["price_cents"]:
+        await _notify(context, item["seller_id"], f"✅ أُعيد {_money(item['price_cents'])} إلى رصيدك.")
+    await _show(update, "✅ خُصم المبلغ من المشتري.", [("🧾 السجل", "mm:log"), _BACK_ADMIN])
+
+
 # ==================== الموزّع ====================
-_OWNER_ACTIONS = {"admin", "toggle", "suspend", "ban", "refund", "pay", "email", "own", "ownadd", "edit"}
+_OWNER_ACTIONS = {"admin", "toggle", "suspend", "ban", "refund", "pay", "email", "own", "ownadd", "edit", "case", "ask", "log", "takeask", "take"}
 _ITEM_ACTIONS = {"verify": _verify, "withdraw": _withdraw, "country": _country, "buy": _buy,
                  "code": _code, "done": _logged_in, "stay": _stay, "release": _release,
                  "dispute": _dispute, "star": _star_invoice}
@@ -1053,6 +1143,8 @@ async def market_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 context.user_data["mm_flow"] = {"step": "email"}
                 await _show(update, "📧 أرسل الإيميل وكلمة مرور التطبيق بالشكل:\n<code>email:app_password</code>",
                             [("❌ إلغاء", "mm:admin")])
+            elif action == "log":
+                await _refund_log(update, context)
             elif action == "own":
                 await _own_list(update, context, int(arg or 0))
             elif action == "ownadd":
@@ -1073,6 +1165,16 @@ async def market_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 elif action == "open":
                     if _may_access(uid, item):
                         await _access_screen(update, arg, item, buyer=item["status"] == "sold")
+                elif action == "case":
+                    await _case(update, context, arg, item)
+                elif action in ("ask", "takeask"):
+                    take = action == "takeask"
+                    await _show(update, (
+                        f"❓ {'خصم' if take else 'إرجاع'} <b>{_paid_text(item)}</b> "
+                        f"{'من' if take else 'إلى'} المشتري <code>{item.get('buyer_id')}</code>؟"),
+                        [("✅ نعم", f"mm:{'take' if take else 'refund'}:{arg}"), ("❌ لا", f"mm:case:{arg}")])
+                elif action == "take":
+                    await _take_back(update, context, arg, item)
                 elif action in ("refund", "pay"):
                     await _resolve(update, context, arg, item, action == "refund")
                 elif action == "suspend":
