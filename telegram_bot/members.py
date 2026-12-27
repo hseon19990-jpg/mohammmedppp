@@ -699,7 +699,8 @@ async def add_account_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
         first_line = text.splitlines()[0].strip() if text else ""
         email = clean_email(first_line)          # للتخزين والعرض (كما كتبه العضو)
         email_key = normalize_email(email)       # للمقارنة (النقاط في Gmail مهملة)
-        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        # الإيميل القديم: حروف إنجليزية وأرقام فقط ثم @gmail.com
+        if not re.fullmatch(r"[A-Za-z0-9]+@(?i:gmail\.com)", first_line, re.ASCII):
             await update.message.reply_text(t(uid, "add_invalid_email"))
             return
         valid_domain = await asyncio.to_thread(is_valid_email_domain, email)
