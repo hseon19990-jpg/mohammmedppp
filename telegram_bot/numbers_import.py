@@ -531,6 +531,7 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 buttons.append(("🚪 طرد كل الجلسات وإعادة تعيين 2FA", f"numkick:{rid}"))
         if rec.get("owner") and rec.get("session"):
+            buttons.append(("🔁 تدوير كامل (جلسة جديدة + طرد + إلغاء القديمة)", f"numrotate:{rid}"))
             buttons.append(("🚪 طرد الجلسات فقط", f"numkickonly:{rid}"))
             buttons.append(("📱 الأجهزة المسجلة", f"numdev:{rid}"))
             buttons.append(("✏️ تغيير الاسم", f"numrenm:{rid}"))
@@ -678,6 +679,24 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
         return
 
+    if data.startswith("numrotate:"):
+        rid = data.split(":", 1)[1]
+        rec = records.get(rid)
+        if not rec or not rec.get("session"):
+            await query.answer("لا توجد جلسة محفوظة لهذا الرقم.", show_alert=True)
+            return
+        api_id, api_hash = db.get("api_id"), db.get("api_hash")
+        if not api_id or not api_hash:
+            await query.answer("⚠️ بيانات الاتصال (API) غير محفوظة، أعد السحب.", show_alert=True)
+            return
+        await query.edit_message_text(
+            f"⏳ جارٍ فتح الجلسة والتحقق منها لرقم {rec.get('phone')}، ثم إنشاء جلسة جديدة "
+            "بأي طريقة ممكنة (QR فأولاً، OTP احتياطياً)، تسجيل الدخول بها، طرد كل الجلسات "
+            "الأخرى (بما فيها الجلسة الأصلية) — قد يستغرق هذا حتى دقيقتين...")
+        text, buttons = await _full_rotate(rid, rec, api_id, api_hash)
+        await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
+        return
+
     if data.startswith("numkickonly:"):
         rid = data.split(":", 1)[1]
         rec = records.get(rid)
@@ -723,6 +742,59 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode=ParseMode.MARKDOWN,
             reply_markup=kb_single("❌ إلغاء", f"numn:{rid}"))
         return
+
+
+async def _full_rotate(rid: str, rec: dict, api_id: str, api_hash: str):
+    """تدوير كامل بالترتيب المطلوب: فتح الجلسة المخزّنة ← إنشاء جلسة جديدة
+    بأي طريقة ممكنة (QR أولاً، OTP احتياطياً عبر الجلسة الأصلية) ← تسجيل
+    الدخول بالجديدة ← طرد كل الجلسات الأخرى (تلغي القديمة ضمنها) ← حفظ
+    الجلسة الجديدة بدل القديمة في المخزون. إن كان 2FA مفعّلاً وكلمته مجهولة
+    فعلاً، لا تُنشأ جلسة جديدة الآن (تيليجرام يمنع ذلك دون الكلمة الحقيقية)؛
+    عندها تُطرَد الجلسات الأخرى فقط وتُجدوَل إعادة تعيين 2FA الرسمية تلقائياً،
+    تماماً كزر «طرد كل الجلسات وإعادة تعيين 2FA» الموجود للمجهولة."""
+    phone = rec.get("phone") or rid
+    back = [("🔙 رجوع", f"numn:{rid}")]
+    try:
+        from telegram_bot.session_import import create_fresh_session
+    except ImportError:
+        return ("⚠️ تعذّر تحميل وحدة التدوير.", back)
+
+    result = await create_fresh_session(rec["session"], api_id, api_hash)
+    status = result.get("status")
+
+    if status == "invalid":
+        return (f"🔒 الجلسة منتهية أو أُلغيت لرقم {phone} — لم تُفتح أصلاً.", back)
+
+    if status == "pending_2fa_reset":
+        # create_fresh_session يحفظ السجل المحدَّث بنفسه عبر _import_session_record.
+        return (
+            f"❓ *2FA مفعّل وكلمته مجهولة فعلاً لرقم {phone}* — لا يمكن إنشاء جلسة "
+            "جديدة بدون الكلمة الحقيقية (قيد أمني من تيليجرام نفسه، وليس خللاً هنا).\n\n"
+            f"{result.get('msg', '')}\n\n"
+            "تم طرد كل الجلسات الأخرى الآن، وبدأت/استمرت مهلة إعادة تعيين 2FA الرسمية — "
+            "ستكتمل تلقائياً بعدها.",
+            back,
+        )
+
+    if not result.get("ok"):
+        return (f"❌ فشل التدوير الكامل لرقم {phone}:\n{result.get('msg', '')}", back)
+
+    # ═══ نجاح: جلسة جديدة فعّالة، طُردت كل الجلسات الأخرى (والأصلية ضمنها) ═══
+    new_session = result.get("session")
+    if new_session:
+        rec["session"] = new_session
+        rec["twofa"] = OWNER_FIXED_2FA_PASSWORD
+        rec.pop("twofa_reset_date", None)
+        _save_record(rid, rec)
+    return (
+        f"✅ *تم التدوير الكامل لرقم {phone}!*\n\n"
+        "1️⃣ فُتحت الجلسة المخزَّنة وتحقّقنا أنها صالحة.\n"
+        "2️⃣ أُنشئت جلسة جديدة كلياً (auth_key مختلف).\n"
+        "3️⃣ سُجِّل الدخول بالجلسة الجديدة.\n"
+        "4️⃣ طُردت كل الجلسات الأخرى — بما فيها الجلسة الأصلية التي رفعتها، فأصبحت ملغاة نهائياً.\n\n"
+        f"{result.get('msg', '')}",
+        back,
+    )
 
 
 async def _kick_only(rid: str, rec: dict, api_id: str, api_hash: str):

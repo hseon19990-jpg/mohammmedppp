@@ -392,6 +392,75 @@ async def _retry_kick_other_sessions(session_string: str, phone, api_id: str, ap
     logger.warning("session_import: retry_kick استسلم للحساب %s", phone or "?")
 
 
+async def _rotate_via_otp_fallback(old_client, phone: str, api_id: str, api_hash: str,
+                                    resolved_password: str | None) -> dict:
+    """محاولة ثانية بطريقة مختلفة (OTP عبر 777000) عندما يفشل QR في تفعيل
+    الجلسة الجديدة. تُستخدم فقط كاحتياط — QR يبقى الطريقة الأولى دائماً."""
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.errors import SessionPasswordNeededError, FloodWaitError
+
+    if not phone:
+        return {"ok": False, "msg": "لا يُعرف رقم الحساب — لا يمكن إرسال كود OTP بدونه."}
+
+    otp_client = TelegramClient(StringSession(), int(api_id), api_hash)
+    success = False
+    try:
+        await asyncio.wait_for(otp_client.connect(), timeout=20)
+        try:
+            sent = await asyncio.wait_for(otp_client.send_code_request(phone), timeout=20)
+        except FloodWaitError as fw:
+            return {"ok": False, "msg": f"FloodWait {fw.seconds}ث — تيليجرام يطلب الانتظار قبل طلب كود جديد."}
+
+        code = None
+        for _ in range(15):  # حتى 30 ثانية
+            await asyncio.sleep(2)
+            try:
+                msgs = await old_client.get_messages(777000, limit=5)
+                for m in msgs:
+                    if m.message:
+                        match = _re2.search(r"(\d{4,7})", m.message)
+                        if match:
+                            code = match.group(1)
+                            break
+                if code:
+                    break
+            except Exception:
+                pass
+
+        if not code:
+            return {"ok": False, "msg": "لم يصل كود OTP خلال 30 ثانية."}
+
+        try:
+            await asyncio.wait_for(
+                otp_client.sign_in(phone, code, phone_code_hash=sent.phone_code_hash), timeout=15)
+        except SessionPasswordNeededError:
+            if not resolved_password:
+                return {"ok": False, "msg": "الحساب يطلب كلمة 2FA ولا توجد كلمة معروفة لتجربتها."}
+            try:
+                await asyncio.wait_for(otp_client.sign_in(password=resolved_password), timeout=15)
+            except Exception as pw_e:
+                return {"ok": False, "msg": f"كلمة 2FA رُفضت: {str(pw_e)[:100]}"}
+        except Exception as se:
+            return {"ok": False, "msg": f"فشل sign_in: {str(se)[:100]}"}
+
+        if not await asyncio.wait_for(otp_client.is_user_authorized(), timeout=10):
+            return {"ok": False, "msg": "الجلسة الجديدة لم تُفعَّل بعد كود OTP."}
+
+        success = True
+        return {"ok": True, "client": otp_client, "session": otp_client.session.save()}
+    except Exception as e:
+        return {"ok": False, "msg": f"{type(e).__name__}: {str(e)[:120]}"}
+    finally:
+        # عند النجاح: المتصل (otp_client) يصبح new_client لدى المستدعي، وهو من
+        # يُغلقه لاحقاً. عند الفشل: نُغلقه هنا فوراً لئلا تبقى جلسة معلّقة.
+        if not success:
+            try:
+                await otp_client.disconnect()
+            except Exception:
+                pass
+
+
 async def create_fresh_session(old_session_str: str, api_id: str, api_hash: str,
                                 notify_bot=None, notify_chat_id=None) -> dict:
     """نفس منطق بوت الشغلي الثلاثي حسب حالة 2FA. يُرجع dict:
@@ -515,8 +584,17 @@ async def create_fresh_session(old_session_str: str, api_id: str, api_hash: str,
                 await asyncio.sleep(5)
 
         if not authorized:
-            return {"ok": False, "phone": phone, "session": None, "status": "failed",
-                    "msg": "لم تُفعَّل الجلسة الجديدة بعد قبول التوكن. جرّب إرسال نفس الملف مرة أخرى."}
+            # ── QR لم ينجح — نجرّب OTP كطريقة بديلة قبل الاستسلام ──────────
+            try:
+                await new_client.disconnect()
+            except Exception:
+                pass
+            otp_result = await _rotate_via_otp_fallback(old_client, phone, api_id, api_hash, resolved_password)
+            if not otp_result["ok"]:
+                return {"ok": False, "phone": phone, "session": None, "status": "failed",
+                        "msg": f"فشل QR ثم فشل OTP أيضاً — {otp_result['msg']}"}
+            new_client = otp_result["client"]
+            authorized = True
 
         new_session_str = new_client.session.save()
 
@@ -681,10 +759,8 @@ async def maybe_auto_clone_session_from_message(update: Update, context: Context
         return True
 
     msg = await message.reply_text(
-        ("⏳ تم اكتشاف جلسة — جاري التحقق منها وتخزينها كما هي (بلا أي فتح أو تدوير)..."
-         if len(candidates) == 1 else
-         f"⏳ هذا يحتوي *{len(candidates)}* حساب/جلسة — جاري التحقق منها وتخزينها كما هي "
-         "(بلا أي فتح أو تدوير)..."),
+        ("⏳ تم اكتشاف جلسة — جاري تسجيل الدخول والتحقق منها..." if len(candidates) == 1 else
+         f"⏳ هذا يحتوي *{len(candidates)}* حساب/جلسة — جاري تسجيل الدخول والتحقق من كل واحدة..."),
         parse_mode=ParseMode.MARKDOWN,
     )
 
@@ -692,17 +768,22 @@ async def maybe_auto_clone_session_from_message(update: Update, context: Context
 
     lines = []
     if len(candidates) > 1:
-        lines.append("📋 *تقرير التخزين*")
+        lines.append("📋 *تقرير تسجيل الدخول*")
         lines.append(f"📦 الإجمالي: {report['total']}")
         lines.append("")
     if report["stored"]:
-        lines.append(f"✅ *تم تخزينها كما هي ({len(report['stored'])})* — لم تُفتح ولم تُدوَّر ولم تُطرد أي جلسة:")
+        lines.append(f"✅ *سُجِّل الدخول وتحقَّقنا منها ({len(report['stored'])})*:")
         for item in report["stored"]:
             lines.append(f"• `{item['phone'] or 'بدون رقم'}`")
         lines.append("")
         lines.append(
-            "لإدارة أي رقم منها (طرد الجلسات، عرض الأجهزة المسجلة، تغيير الاسم أو "
-            "اليوزر): «👑 أرقام المالك» ← اختر الرقم."
+            "🔁 خلال ثوانٍ سيبدأ البوت تلقائياً بإنشاء جلسة جديدة لكل حساب منها وطرد الجلسة "
+            "الأصلية (تدوير تلقائي) — ستصلك رسالة تأكيد منفصلة لكل رقم عند الانتهاء."
+        )
+        lines.append("")
+        lines.append(
+            "في أي وقت يمكنك أيضاً تعديل معلومات الحساب يدوياً (الاسم، اليوزر، الأجهزة "
+            "المسجلة، طرد الجلسات) من «👑 أرقام المالك» ← اختر الرقم."
         )
         lines.append("")
     if report["failed"]:
@@ -714,7 +795,73 @@ async def maybe_auto_clone_session_from_message(update: Update, context: Context
         lines.append("لم يُنجز شيء — الجلسة/الجلسات الأصلية لم تُمس بأي شكل.")
 
     await msg.edit_text("\n".join(lines).strip() or "لا نتيجة.", parse_mode=ParseMode.MARKDOWN)
+
+    # ── تدوير تلقائي بعد مهلة قصيرة (~10 ثوانٍ) لكل حساب سُجِّل دخوله بنجاح ──
+    for item in report["stored"]:
+        if item.get("phone"):
+            asyncio.create_task(
+                _auto_rotate_after_delay(item["phone"], api_id, api_hash,
+                                          context.bot, user.id, delay=10)
+            )
+
     return True
+
+
+async def _auto_rotate_after_delay(phone: str, api_id: str, api_hash: str,
+                                    bot, notify_chat_id: int, delay: int = 10):
+    """بعد تسجيل الدخول للحساب مباشرة، ينتظر مهلة قصيرة ثم يُنشئ جلسة جديدة
+    تلقائياً (بأي طريقة ممكنة)، يسجّل الدخول بها، ويطرد كل الجلسات الأخرى —
+    بما فيها الجلسة الأصلية — بلا أي تدخّل من المالك. المالك يبقى قادراً في
+    أي لحظة على تعديل معلومات الحساب يدوياً (اسم/يوزر/أجهزة) من «👑 أرقام
+    المالك» سواء قبل أو بعد اكتمال هذا التدوير."""
+    await asyncio.sleep(delay)
+    rid = f"own:{phone}"
+    db = _load()
+    rec = db["records"].get(rid)
+    if not rec or not rec.get("session"):
+        return  # رُفع الرقم أو حُذف قبل أن يحين دور التدوير
+
+    result = await create_fresh_session(rec["session"], api_id, api_hash)
+    status = result.get("status")
+
+    try:
+        if status == "invalid":
+            await bot.send_message(
+                notify_chat_id,
+                f"🔒 تعذّر التدوير التلقائي لرقم `{phone}` — الجلسة أصبحت منتهية قبل أن يحين دورها.",
+                parse_mode=ParseMode.MARKDOWN,
+            )
+            return
+
+        if status == "pending_2fa_reset":
+            await bot.send_message(
+                notify_chat_id,
+                f"❓ *2FA مفعّل وكلمته مجهولة فعلاً لرقم* `{phone}` — لا يمكن إنشاء جلسة جديدة "
+                f"بدون الكلمة الحقيقية (قيد أمني من تيليجرام نفسه).\n\n{result.get('msg', '')}\n\n"
+                "طُردت كل الجلسات الأخرى الآن، وبدأت/استمرت مهلة إعادة تعيين 2FA الرسمية — "
+                "ستكتمل تلقائياً بعدها.",
+                parse_mode=ParseMode.MARKDOWN,
+            )
+            return
+
+        if not result.get("ok"):
+            await bot.send_message(
+                notify_chat_id,
+                f"❌ فشل التدوير التلقائي لرقم `{phone}`:\n{result.get('msg', '')}\n\n"
+                f"يمكنك إعادة المحاولة يدوياً من «👑 أرقام المالك ← {phone} ← 🔁 تدوير كامل».",
+                parse_mode=ParseMode.MARKDOWN,
+            )
+            return
+
+        await bot.send_message(
+            notify_chat_id,
+            f"✅ *اكتمل التدوير التلقائي لرقم* `{phone}`!\n\n"
+            "أُنشئت جلسة جديدة كلياً، سُجِّل الدخول بها، وطُردت كل الجلسات الأخرى — بما فيها "
+            f"الجلسة الأصلية التي رُفعت.\n\n{result.get('msg', '')}",
+            parse_mode=ParseMode.MARKDOWN,
+        )
+    except Exception:
+        logger.warning("session_import: تعذّر إرسال رسالة نتيجة التدوير التلقائي لرقم %s", phone)
 
 
 async def auto_clone_session_entry(update: Update, context: ContextTypes.DEFAULT_TYPE):

@@ -1156,7 +1156,7 @@ async def _route(update: Update, context: ContextTypes.DEFAULT_TYPE):
         from telegram_bot.numbers_broadcast import numbc_router
         await numbc_router(update, context)
     elif data.startswith(("numo:", "numf:", "numc:", "numn:", "numget:", "numkick:", "numbulkkick:", "numownerbulk:", "numexport:",
-                          "numkickonly:", "numdev:", "numrenm:", "numrenu:")):
+                          "numkickonly:", "numdev:", "numrenm:", "numrenu:", "numrotate:")):
         await numbers_router(update, context)
     elif data == "referral_stats":
         await referral_stats(update, context)
