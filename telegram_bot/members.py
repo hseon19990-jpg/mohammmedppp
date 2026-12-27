@@ -2150,7 +2150,7 @@ async def restore_leave_checks(application: Application):
 async def daily_backup_job(context: ContextTypes.DEFAULT_TYPE):
     try:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        for source_name in ("users.json", "config.json", "admins.json", "admin_activity.json", "admin_salary.json"):
+        for source_name in ("users.json", "config.json", "admins.json", "admin_activity.json", "admin_salary.json", "promo_links.json"):
             source = DATA_DIR / source_name
             if source.exists():
                 shutil.copy2(source, BACKUP_DIR / f"{source.stem}_{stamp}.json")

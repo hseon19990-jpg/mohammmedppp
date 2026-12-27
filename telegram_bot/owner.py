@@ -1037,6 +1037,7 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("🗑 الإيميلات المحذوفة", "deleted_emails"),
         ("🔐 فحص IMAP", "imap_check_menu"),
         ("🔗 نظام الإحالة", "referral_settings"),
+        ("📣 رابط التشهير", "promo_menu"),
         ("🚀 خدمات الرشق", "smm_adm"),
         ("🌐 API مواقع الرشق", "smm_adm_pn"),
         ("🛡 حماية الإحالات والنجوم", "rg_panel"),

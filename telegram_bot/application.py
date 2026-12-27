@@ -101,6 +101,12 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_forced_channel(update, context):
         return
 
+    # ═══ رابط التشهير: اسم الرابط (المالك) ═══
+    if context.user_data.get("mode") == "promo_name" and user_id == OWNER_ID:
+        from telegram_bot.promo_links import handle_promo_name
+        await handle_promo_name(update, context)
+        return
+
     # ═══ سوق الأعضاء (السعر ← الرقم ← الكود ← المصادقة) ═══
     if isinstance(context.user_data.get("mm_flow"), dict):
         from telegram_bot.member_market import market_handle_text
@@ -417,7 +423,7 @@ _NAV_BUTTONS = frozenset({
     "main_menu", "ask_ai", "sell_email_menu", "sell_new_email", "gifts_menu", "tasks_menu",
     "tasks_topup", "my_accounts", "top_sellers", "tutorials", "withdraw_store",
     "tg_lion_type_menu", "smm_all_menu", "referral_menu", "language_menu", "volunteer_menu",
-    "invsup_panel", "invsup_promo", "admin_panel", "admin_settings", "owner_panel",
+    "invsup_panel", "invsup_promo", "admin_panel", "admin_settings", "owner_panel", "promo_menu",
     "mm:home", "mm:sell", "mm:browse:0", "mm:admin",
 })
 
@@ -460,6 +466,10 @@ async def _route(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("rg_"):
         from telegram_bot.referral_guard import rg_router
         await rg_router(update, context)
+        return
+    if data.startswith("promo_"):
+        from telegram_bot.promo_links import promo_router
+        await promo_router(update, context)
         return
     if data == "main_menu":
         await main_menu(update, context)
@@ -1253,6 +1263,7 @@ async def owner_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                ("🗑 الإيميلات المحذوفة", "deleted_emails"),
                ("🔐 فحص IMAP", "imap_check_menu"),
                ("🔗 نظام الإحالة", "referral_settings"),
+               ("📣 رابط التشهير", "promo_menu"),
                ("🛡 حماية الإحالات والنجوم", "rg_panel"),
                ("💰 خصم/منح نقاط", "points_management"),
                ("🔙 القائمة الرئيسية", "main_menu")]
@@ -1297,6 +1308,8 @@ async def initialize_application(application: Application):
         logger.exception("migrate_second_check_blocks failed")
     if application.job_queue:
         application.job_queue.run_repeating(ref_contest_tick, interval=60, first=30)
+        from telegram_bot.promo_links import promo_weekly_job
+        application.job_queue.run_repeating(promo_weekly_job, interval=3600, first=120)
         application.job_queue.run_repeating(finalize_stale_rejections_job, interval=600, first=60)
         from telegram_bot.tasks import tasks_channel_health_job
         from telegram_bot.referral_guard import rg_admin_check_job

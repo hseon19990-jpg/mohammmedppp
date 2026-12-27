@@ -3757,6 +3757,8 @@ def register_start(user_id: int, payload: str) -> str:
             else:
                 register_supervisor_invitee(user_id, sup_code)
         payload = ""
+    from telegram_bot.promo_links import register_promo_join
+    register_promo_join(user_id, payload, existed)
     code = parse_referral_payload(payload)
     if code and user_id != OWNER_ID:
         if existed:
