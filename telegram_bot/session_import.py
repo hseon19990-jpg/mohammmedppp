@@ -574,6 +574,50 @@ async def create_fresh_session(old_session_str: str, api_id: str, api_hash: str,
                     pass
 
 
+async def _store_session_untouched(session_str: str, api_id: str, api_hash: str) -> dict:
+    """يفحص الجلسة المرسلة فقط (اتصال + get_me) ويخزّنها كما هي في مخزون
+    أرقام المالك — بلا أي فتح/تدوير/طرد/لمس لـ2FA. كل تلك الإجراءات أصبحت
+    يدوية الآن من داخل «👑 أرقام المالك ← الرقم» (أزرار: طرد الجلسات فقط،
+    الأجهزة المسجلة، تغيير الاسم/اليوزر)."""
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+
+    client = TelegramClient(StringSession(session_str), int(api_id), api_hash)
+    try:
+        await asyncio.wait_for(client.connect(), timeout=20)
+        if not await asyncio.wait_for(client.is_user_authorized(), timeout=10):
+            return {"ok": False, "phone": None, "status": "invalid",
+                    "msg": "الجلسة المرسلة منتهية الصلاحية أو غير صالحة."}
+        try:
+            me = await asyncio.wait_for(client.get_me(), timeout=15)
+            phone = "+" + str(getattr(me, "phone", "") or "").lstrip("+")
+        except Exception:
+            phone = None
+        _import_session_record(phone, session_str, None)
+        return {"ok": True, "phone": phone, "status": "stored", "msg": ""}
+    except Exception as exc:
+        return {"ok": False, "phone": None, "status": "failed",
+                "msg": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def store_sessions_batch_untouched(candidates, api_id: str, api_hash: str) -> dict:
+    report = {"stored": [], "failed": [], "total": len(candidates)}
+    for session_str, fmt in candidates:
+        result = await _store_session_untouched(session_str, api_id, api_hash)
+        entry = {"phone": result.get("phone"), "msg": result.get("msg"), "format": fmt}
+        if result.get("ok"):
+            report["stored"].append(entry)
+        else:
+            report["failed"].append(entry)
+        await asyncio.sleep(1.0)
+    return report
+
+
 async def create_fresh_sessions_batch(candidates, api_id: str, api_hash: str,
                                        notify_bot=None, notify_chat_id=None) -> dict:
     report = {"success": [], "pending": [], "failed": [], "total": len(candidates)}
@@ -637,46 +681,39 @@ async def maybe_auto_clone_session_from_message(update: Update, context: Context
         return True
 
     msg = await message.reply_text(
-        ("⏳ تم اكتشاف جلسة — جاري فحصها وتأمينها تلقائياً..." if len(candidates) == 1 else
-         f"⏳ هذا يحتوي *{len(candidates)}* حساب/جلسة — جاري فتحها وتأمين كل واحد حسب حالة 2FA عليه..."),
+        ("⏳ تم اكتشاف جلسة — جاري التحقق منها وتخزينها كما هي (بلا أي فتح أو تدوير)..."
+         if len(candidates) == 1 else
+         f"⏳ هذا يحتوي *{len(candidates)}* حساب/جلسة — جاري التحقق منها وتخزينها كما هي "
+         "(بلا أي فتح أو تدوير)..."),
         parse_mode=ParseMode.MARKDOWN,
     )
 
-    report = await create_fresh_sessions_batch(candidates, api_id, api_hash,
-                                                notify_bot=context.bot, notify_chat_id=user.id)
+    report = await store_sessions_batch_untouched(candidates, api_id, api_hash)
 
     lines = []
     if len(candidates) > 1:
-        lines.append("📋 *تقرير معالجة الجلسات*")
+        lines.append("📋 *تقرير التخزين*")
         lines.append(f"📦 الإجمالي: {report['total']}")
         lines.append("")
-    if report["success"]:
-        lines.append(f"✅ *تم تأمينها وتدويرها ({len(report['success'])})*")
-        for item in report["success"]:
+    if report["stored"]:
+        lines.append(f"✅ *تم تخزينها كما هي ({len(report['stored'])})* — لم تُفتح ولم تُدوَّر ولم تُطرد أي جلسة:")
+        for item in report["stored"]:
             lines.append(f"• `{item['phone'] or 'بدون رقم'}`")
         lines.append("")
-    if report["pending"]:
         lines.append(
-            f"⏳ *بانتظار مهلة 2FA الأسبوعية ({len(report['pending'])})* — "
-            "طُردت باقي الجلسات الآن، والتأمين يكتمل تلقائياً بعد المهلة")
-        for item in report["pending"]:
-            lines.append(f"• `{item['phone'] or 'بدون رقم'}`")
+            "لإدارة أي رقم منها (طرد الجلسات، عرض الأجهزة المسجلة، تغيير الاسم أو "
+            "اليوزر): «👑 أرقام المالك» ← اختر الرقم."
+        )
         lines.append("")
     if report["failed"]:
         lines.append(f"❌ *فشلت ({len(report['failed'])})*")
         for item in report["failed"]:
             lines.append(f"• `{item['phone'] or 'بدون رقم'}` — {item['msg']}")
         lines.append("")
-    if not report["success"] and not report["pending"]:
+    if not report["stored"]:
         lines.append("لم يُنجز شيء — الجلسة/الجلسات الأصلية لم تُمس بأي شكل.")
 
     await msg.edit_text("\n".join(lines).strip() or "لا نتيجة.", parse_mode=ParseMode.MARKDOWN)
-
-    for item in report["success"]:
-        buf = _io.BytesIO(item["session"].encode("utf-8"))
-        buf.name = f"new_session_{(item['phone'] or 'account').strip('+')}.txt"
-        await context.bot.send_document(chat_id=user.id, document=buf, filename=buf.name)
-
     return True
 
 

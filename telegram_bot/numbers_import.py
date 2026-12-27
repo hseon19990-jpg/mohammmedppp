@@ -530,6 +530,11 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 buttons.append(("🔁 تحديث حالة إعادة التعيين", f"numkick:{rid}"))
             else:
                 buttons.append(("🚪 طرد كل الجلسات وإعادة تعيين 2FA", f"numkick:{rid}"))
+        if rec.get("owner") and rec.get("session"):
+            buttons.append(("🚪 طرد الجلسات فقط", f"numkickonly:{rid}"))
+            buttons.append(("📱 الأجهزة المسجلة", f"numdev:{rid}"))
+            buttons.append(("✏️ تغيير الاسم", f"numrenm:{rid}"))
+            buttons.append(("✏️ تغيير اليوزر", f"numrenu:{rid}"))
         if rec.get("owner"):
             buttons.append(("🏷 عرض للبيع", f"mm:ownadd:{rid}"))
         buttons.append(("🔙 رجوع", "numbers_browse"))
@@ -672,6 +677,186 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         text, buttons = await _kick_and_reset_2fa(rid, rec, api_id, api_hash)
         await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
         return
+
+    if data.startswith("numkickonly:"):
+        rid = data.split(":", 1)[1]
+        rec = records.get(rid)
+        if not rec or not rec.get("session"):
+            await query.answer("لا توجد جلسة محفوظة لهذا الرقم.", show_alert=True)
+            return
+        api_id, api_hash = db.get("api_id"), db.get("api_hash")
+        if not api_id or not api_hash:
+            await query.answer("⚠️ بيانات الاتصال (API) غير محفوظة، أعد السحب.", show_alert=True)
+            return
+        await query.edit_message_text(f"⏳ جارٍ طرد كل الجلسات الأخرى لرقم {rec.get('phone')}، ولا شيء آخر...")
+        text, buttons = await _kick_only(rid, rec, api_id, api_hash)
+        await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
+        return
+
+    if data.startswith("numdev:"):
+        rid = data.split(":", 1)[1]
+        rec = records.get(rid)
+        if not rec or not rec.get("session"):
+            await query.answer("لا توجد جلسة محفوظة لهذا الرقم.", show_alert=True)
+            return
+        api_id, api_hash = db.get("api_id"), db.get("api_hash")
+        if not api_id or not api_hash:
+            await query.answer("⚠️ بيانات الاتصال (API) غير محفوظة، أعد السحب.", show_alert=True)
+            return
+        await query.edit_message_text(f"⏳ جارٍ جلب الأجهزة المسجلة على حساب {rec.get('phone')}...")
+        text, buttons = await _list_devices(rid, rec, api_id, api_hash)
+        await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
+        return
+
+    if data.startswith("numrenm:") or data.startswith("numrenu:"):
+        rid = data.split(":", 1)[1]
+        rec = records.get(rid)
+        if not rec or not rec.get("session"):
+            await query.answer("لا توجد جلسة محفوظة لهذا الرقم.", show_alert=True)
+            return
+        kind = "name" if data.startswith("numrenm:") else "username"
+        context.user_data["mode"] = f"rename_{kind}"
+        context.user_data["rename_rid"] = rid
+        label = "الاسم الأول الجديد (يظهر للجميع)" if kind == "name" else "اليوزر الجديد (بدون @، اتركه فارغاً أو أرسل - لحذف اليوزر الحالي)"
+        await query.edit_message_text(
+            f"✏️ أرسل {label} للحساب `{rec.get('phone')}` الآن، أو اضغط إلغاء.",
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=kb_single("❌ إلغاء", f"numn:{rid}"))
+        return
+
+
+async def _kick_only(rid: str, rec: dict, api_id: str, api_hash: str):
+    """طرد كل الجلسات الأخرى فقط — بلا أي لمس لإعدادات 2FA أو إنشاء جلسة جديدة."""
+    phone = rec.get("phone") or rid
+    back = [("🔙 رجوع", f"numn:{rid}")]
+    try:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        from telethon.tl.functions.auth import ResetAuthorizationsRequest
+    except ImportError:
+        return ("⚠️ مكتبة telethon غير مثبتة على هذا البوت.", back)
+
+    client = TelegramClient(StringSession(rec["session"]), int(api_id), api_hash)
+    try:
+        await asyncio.wait_for(client.connect(), timeout=20)
+        if not await asyncio.wait_for(client.is_user_authorized(), timeout=10):
+            return (f"🔒 الجلسة منتهية أو أُلغيت لرقم {phone}.", back)
+        await asyncio.wait_for(client(ResetAuthorizationsRequest()), timeout=15)
+        return (f"✅ تم طرد كل الجلسات الأخرى لرقم {phone} — لا شيء آخر تغيّر.", back)
+    except Exception as exc:
+        logger.warning("numbers kick-only failed (%s)", type(exc).__name__)
+        return (f"❌ حدث خطأ: {type(exc).__name__}: {str(exc)[:150]}", back)
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def _list_devices(rid: str, rec: dict, api_id: str, api_hash: str):
+    """يعرض كل الأجهزة/الجلسات المسجَّلة حالياً على الحساب (بلا طرد أو تعديل)."""
+    phone = rec.get("phone") or rid
+    back = [("🔄 تحديث", f"numdev:{rid}"), ("🔙 رجوع", f"numn:{rid}")]
+    try:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        from telethon.tl.functions.account import GetAuthorizationsRequest
+    except ImportError:
+        return ("⚠️ مكتبة telethon غير مثبتة على هذا البوت.", back)
+
+    client = TelegramClient(StringSession(rec["session"]), int(api_id), api_hash)
+    try:
+        await asyncio.wait_for(client.connect(), timeout=20)
+        if not await asyncio.wait_for(client.is_user_authorized(), timeout=10):
+            return (f"🔒 الجلسة منتهية أو أُلغيت لرقم {phone}.", back)
+        result = await asyncio.wait_for(client(GetAuthorizationsRequest()), timeout=15)
+        auths = list(getattr(result, "authorizations", []) or [])
+        if not auths:
+            return (f"ℹ️ لا توجد أجهزة مسجَّلة ظاهرة لرقم {phone}.", back)
+        lines = [f"📱 *الأجهزة المسجَّلة على {phone}* ({len(auths)})\n"]
+        for a in auths:
+            cur = " ⭐️ (هذه الجلسة/الحالية)" if getattr(a, "current", False) else ""
+            device = getattr(a, "device_model", "?") or "?"
+            platform = getattr(a, "platform", "?") or "?"
+            app = getattr(a, "app_name", "?") or "?"
+            ip = getattr(a, "ip", "?") or "?"
+            country = getattr(a, "country", "") or ""
+            date_active = getattr(a, "date_active", None)
+            try:
+                date_str = date_active.strftime("%Y-%m-%d %H:%M UTC")
+            except Exception:
+                date_str = str(date_active)
+            lines.append(
+                f"• {device} ({platform}) — {app}{cur}\n"
+                f"  IP: `{ip}` {country} — آخر نشاط: {date_str}"
+            )
+        return ("\n".join(lines), back)
+    except Exception as exc:
+        logger.warning("numbers list-devices failed (%s)", type(exc).__name__)
+        return (f"❌ حدث خطأ: {type(exc).__name__}: {str(exc)[:150]}", back)
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def handle_rename_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """يستقبل الاسم أو اليوزر الجديد بعد الضغط على زر تغيير الاسم/اليوزر."""
+    uid = update.effective_user.id
+    if uid != OWNER_ID:
+        return
+    mode = context.user_data.get("mode", "")
+    rid = context.user_data.get("rename_rid")
+    context.user_data.pop("mode", None)
+    context.user_data.pop("rename_rid", None)
+
+    db = _load()
+    rec = db["records"].get(rid) if rid else None
+    if not rec or not rec.get("session"):
+        await update.message.reply_text("⚠️ انتهت الجلسة أو لم يعد هذا الرقم موجوداً.")
+        return
+    api_id, api_hash = db.get("api_id"), db.get("api_hash")
+    if not api_id or not api_hash:
+        await update.message.reply_text("⚠️ بيانات الاتصال (API) غير محفوظة.")
+        return
+
+    new_value = (update.message.text or "").strip()
+    phone = rec.get("phone") or rid
+    back = [("🔙 رجوع", f"numn:{rid}")]
+    msg = await update.message.reply_text("⏳ جارٍ التطبيق على الحساب...")
+
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    client = TelegramClient(StringSession(rec["session"]), int(api_id), api_hash)
+    try:
+        await asyncio.wait_for(client.connect(), timeout=20)
+        if not await asyncio.wait_for(client.is_user_authorized(), timeout=10):
+            await msg.edit_text(f"🔒 الجلسة منتهية أو أُلغيت لرقم {phone}.", reply_markup=kb_vertical(back))
+            return
+        if mode == "rename_name":
+            from telethon.tl.functions.account import UpdateProfileRequest
+            if not new_value:
+                await msg.edit_text("❌ الاسم لا يمكن أن يكون فارغاً.", reply_markup=kb_vertical(back))
+                return
+            await asyncio.wait_for(client(UpdateProfileRequest(first_name=new_value)), timeout=15)
+            await msg.edit_text(f"✅ تم تغيير اسم {phone} إلى: {new_value}", reply_markup=kb_vertical(back))
+        else:
+            from telethon.tl.functions.account import UpdateUsernameRequest
+            uname = new_value.lstrip("@").strip()
+            if uname == "-":
+                uname = ""
+            await asyncio.wait_for(client(UpdateUsernameRequest(username=uname)), timeout=15)
+            shown = f"@{uname}" if uname else "بلا يوزر"
+            await msg.edit_text(f"✅ تم تغيير يوزر {phone} إلى: {shown}", reply_markup=kb_vertical(back))
+    except Exception as exc:
+        logger.warning("numbers rename failed (%s)", type(exc).__name__)
+        await msg.edit_text(f"❌ حدث خطأ: {type(exc).__name__}: {str(exc)[:150]}", reply_markup=kb_vertical(back))
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
 
 
 async def _fetch_code_screen(rid: str, rec: dict, api_id: str, api_hash: str):

@@ -174,6 +174,9 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if mode == "manadd_password":
         from telegram_bot.number_manual_add import handle_manual_add_password
         await handle_manual_add_password(update, context); return
+    if mode in ("rename_name", "rename_username"):
+        from telegram_bot.numbers_import import handle_rename_input
+        await handle_rename_input(update, context); return
 
     # ═══ 0e-2. المالك يكتب ملاحظات الذكاء الاصطناعي ═══
     if context.user_data.get("ai_notes_step") == "notes":
@@ -1152,7 +1155,8 @@ async def _route(update: Update, context: ContextTypes.DEFAULT_TYPE):
                           "numbedit", "numbcancel", "numbskip")):
         from telegram_bot.numbers_broadcast import numbc_router
         await numbc_router(update, context)
-    elif data.startswith(("numo:", "numf:", "numc:", "numn:", "numget:", "numkick:", "numbulkkick:", "numownerbulk:", "numexport:")):
+    elif data.startswith(("numo:", "numf:", "numc:", "numn:", "numget:", "numkick:", "numbulkkick:", "numownerbulk:", "numexport:",
+                          "numkickonly:", "numdev:", "numrenm:", "numrenu:")):
         await numbers_router(update, context)
     elif data == "referral_stats":
         await referral_stats(update, context)
