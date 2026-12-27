@@ -1011,6 +1011,7 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("🔑 إدارة APIs", "apis_menu"),
         ("🤖 الذكاء الاصطناعي", "ai_settings"),
         ("🚫 إدارة الحظر", "bans_menu"),
+        ("🚷 الأعضاء المحظورين", "pban_menu"),
         ("💰 أسعار المستويات", "set_tier_prices"),
         ("💱 أسعار ماستر/آسيا/أثير", "master_rate_settings"),
         ("🛒 حدود السحب", "withdraw_settings"),
@@ -2649,6 +2650,60 @@ async def admin_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text(
         "⚙️ *إعدادات الأدمن*\n\nاختر الإجراء:",
         parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
+
+
+
+
+
+# ==================== حظر النقاط (الإحالة + الإيميل) ====================
+async def pban_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    data = query.data
+    if data == "pban_add":
+        context.user_data["step"] = "pban_input"
+        await query.edit_message_text("أرسل ID العضو الرقمي لحظره (أو «إلغاء»).",
+                                      reply_markup=kb_single("🔙 رجوع", "pban_menu"))
+        return
+    context.user_data.pop("step", None)
+    if data.startswith("pban_del:"):
+        uid = int(data.split(":", 1)[1])
+        user = get_user(uid)
+        info = dict(user.get("points_frozen") or {})
+        info.pop("full", None)
+        # إن كان مقيداً قبل الحظر يبقى مقيداً
+        user["points_frozen"] = info if info.get("reasons") else {}
+        save_user(uid, user)
+    banned = [int(u) for u in load_json(USERS_DB)
+              if (get_user(int(u)).get("points_frozen") or {}).get("full")]
+    buttons = [("➕ حظر عضو", "pban_add")]
+    buttons += [(f"✅ فك الحظر {u}", f"pban_del:{u}") for u in banned[:30]]
+    buttons.append(("🔙 إعدادات المالك", "owner_panel"))
+    await query.edit_message_text(f"🚷 الأعضاء المحظورين: {len(banned)}",
+                                  reply_markup=kb_vertical(buttons))
+
+
+async def handle_pban_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        return
+    text = (update.message.text or "").strip()
+    back = kb_single("🚷 الأعضاء المحظورين", "pban_menu")
+    if text in ("إلغاء", "الغاء"):
+        context.user_data.pop("step", None)
+        await update.message.reply_text("❌ تم الإلغاء.", reply_markup=back)
+        return
+    if not text.isdigit() or text not in load_json(USERS_DB) or int(text) == OWNER_ID:
+        await update.message.reply_text("⚠️ ID غير صالح أو غير مسجل.", reply_markup=back)
+        return
+    context.user_data.pop("step", None)
+    user = get_user(int(text))
+    info = dict(user.get("points_frozen") or {})
+    info["full"] = True
+    user["points_frozen"] = info
+    save_user(int(text), user)
+    await update.message.reply_text(f"✅ تم حظر {text} من نقاط الإحالة والإيميل.", reply_markup=back)
 
 
 __all__ = [name for name in globals() if not name.startswith("__")]

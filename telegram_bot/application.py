@@ -297,6 +297,8 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_give_points_input(update, context); return
     if step == "give_points_by_id_input" or step == "deduct_points_by_id_input":
         await handle_points_by_id_input(update, context); return
+    if step == "pban_input":
+        await handle_pban_input(update, context); return
     if step == "balance_trace_input":
         await handle_balance_trace_input(update, context); return
     if step == "check_member_input":
@@ -1173,6 +1175,8 @@ async def _route(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await api_add_start(update, context)
     elif data.startswith("api_delete:"):
         await api_delete_execute(update, context)
+    elif data.startswith("pban_"):
+        await pban_menu(update, context)
     elif data == "bans_menu":
         await bans_menu(update, context)
     elif data.startswith("unban_member:"):
@@ -1228,6 +1232,7 @@ async def owner_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                ("🙋 التطوع للأدمن", "volunteer_settings"),
                ("🔑 إدارة APIs", "apis_menu"),
                ("🚫 إدارة الحظر", "bans_menu"),
+               ("🚷 الأعضاء المحظورين", "pban_menu"),
                ("💰 أسعار المستويات", "set_tier_prices"),
                ("💱 أسعار ماستر/آسيا/أثير", "master_rate_settings"),
                ("🛒 حدود السحب", "withdraw_settings"),

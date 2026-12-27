@@ -103,8 +103,18 @@ def signed_money(value: Any) -> float:
         return 0.0
 
 
+def referral_locked_cents(user_data: dict) -> int:
+    """المقيد (وليس المحظور): أرباح الإحالة مجمدة وأرصدة الإيميلات متاحة."""
+    info = user_data.get("points_frozen")
+    if not (isinstance(info, dict) and info) or info.get("full"):
+        return 0
+    return max(0, min(money_to_cents(user_data.get("referral_earnings", 0)),
+                      money_to_cents(user_data.get("balance", 0))))
+
+
 def spendable_balance_cents(user_data: dict) -> int:
     return (
+        -referral_locked_cents(user_data) +
         money_to_cents(user_data.get("balance", 0))
         + money_to_cents(user_data.get("admin_received_balance", 0))
     )
@@ -115,7 +125,7 @@ def debit_spendable_balance(user_data: dict, amount_cents: int) -> bool:
         return False
     regular_cents = money_to_cents(user_data.get("balance", 0))
     admin_cents = money_to_cents(user_data.get("admin_received_balance", 0))
-    regular_debit = min(max(regular_cents, 0), amount_cents)
+    regular_debit = min(max(regular_cents - referral_locked_cents(user_data), 0), amount_cents)
     admin_debit = amount_cents - regular_debit
     user_data["balance"] = cents_to_money(regular_cents - regular_debit)
     user_data["admin_received_balance"] = cents_to_money(admin_cents - admin_debit)
@@ -1754,17 +1764,9 @@ def get_active_restriction_message(user_data: dict) -> Optional[str]:
 def get_points_freeze_message(user_data: dict) -> Optional[str]:
     """تقييد النقاط (رشق إحالات أو مغادرة محالين): لا إشعار عند التقييد، والرسالة تظهر فقط عند محاولة الصرف."""
     info = user_data.get("points_frozen")
-    if not (isinstance(info, dict) and info):
-        return None
-    kinds = {str(r.get("kind")) for r in (info.get("reasons") or []) if isinstance(r, dict)}
-    if kinds == {"left"}:
-        why = "لقد لاحظنا خروج عدد من الأعضاء الذين دعوتهم من البوت بعد وصول نقاط الإحالة، لذلك لا يمكنك استخدام النقاط حالياً."
-    elif kinds == {"flood"} or not kinds:
-        why = "لقد لاحظنا عملية رشق في الإحالات، لذلك لا يمكنك استخدام النقاط حالياً."
-    else:
-        why = "لقد لاحظنا نشاطاً مشبوهاً في إحالاتك، لذلك لا يمكنك استخدام النقاط حالياً."
-    return ("🚫 <b>تم رفض العملية</b>\n\n" + why + "\n"
-            "<i>تواصل مع المالك لمراجعة حسابك.</i>")
+    if not (isinstance(info, dict) and info.get("full")):
+        return None  # المقيد لا يُمنع من الصرف، فقط رصيد الإحالة (referral_locked_cents)
+    return "🚫 <b>أنت محظور من استخدام النقاط</b>\n<i>تواصل مع المالك لمراجعة حسابك.</i>"
 
 
 def get_any_restriction_message(user_data: dict) -> Optional[str]:
