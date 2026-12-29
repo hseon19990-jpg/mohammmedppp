@@ -337,6 +337,53 @@ async def run_fresh_export(bot, rids: list, api_id: str, api_hash: str, channels
         logger.exception("numbers export: فشل إرسال ملفات التصدير")
 
 
+# ==================== ملفات .session (ZIP + TXT) ====================
+def build_sessions_zip(numbers: list) -> bytes:
+    """ملف ZIP فيه ملف .session (صيغة Telethon) لكل جلسة: [{"phone", "session"}]."""
+    import tempfile
+    import zipfile
+    from telethon.sessions import SQLiteSession, StringSession
+
+    buf = _io.BytesIO()
+    used = set()
+    with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        for item in numbers:
+            base = "".join(ch for ch in str(item["phone"]) if ch.isalnum()) or "account"
+            name, n = base, 2
+            while name in used:
+                name, n = f"{base}_{n}", n + 1
+            used.add(name)
+            source = StringSession(item["session"])
+            path = os.path.join(tmp, f"{name}.session")
+            target = SQLiteSession(path)
+            try:
+                target.set_dc(source.dc_id, source.server_address, source.port)
+                target.auth_key = source.auth_key
+                target.save()
+            finally:
+                target.close()
+            archive.write(path, f"{name}.session")
+    return buf.getvalue()
+
+
+async def _send_session_files(bot, numbers: list) -> None:
+    """يرسل للمالك ملف TXT (phone:session) ثم ZIP بملفات .session."""
+    files = (("extra_sessions.txt", build_strat_export_txt),
+             ("sessions.zip", build_sessions_zip))
+    for filename, build in files:
+        try:
+            buf = _io.BytesIO(build(numbers))
+            buf.name = filename
+            await bot.send_document(chat_id=OWNER_ID, document=buf, filename=filename)
+        except Exception:
+            logger.exception("sessions export: failed to send %s", filename)
+            try:
+                await bot.send_message(
+                    OWNER_ID, f"⚠️ تعذر إرسال {filename}. الجلسات محفوظة في مخزون الأرقام.")
+            except Exception:
+                pass
+
+
 # ==================== التصفح ====================
 def _group(records: dict, owner: bool | None = None, known: bool | None = None) -> dict:
     """يُصفّي السجلات: owner=True يعني أرقام المالك فقط (bool(owner) حقل السجل)،
@@ -717,8 +764,13 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             f"⏳ جارٍ إنشاء جلسة إضافية جديدة لرقم {rec.get('phone')} — الجلسة الأصلية (وأي جلسة أخرى) "
             "تبقى تعمل كما هي، لا طرد لأي شيء...")
+        before = len(rec.get("extra_sessions") or [])
         text, buttons = await _create_additional_session(rid, rec, api_id, api_hash)
         await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
+        created = (rec.get("extra_sessions") or [])[before:]
+        if created:
+            await _send_session_files(
+                context.bot, [{"phone": rec.get("phone") or rid, "session": created[-1]["session"]}])
         return
 
     if data.startswith("numsesview:"):
@@ -1209,7 +1261,7 @@ async def numaddses_bulk_router(update: Update, context: ContextTypes.DEFAULT_TY
 async def _bulk_create_additional_sessions(bot, rids: list, api_id: str, api_hash: str):
     """جماعي: ينشئ جلسة إضافية (بدون طرد) لكل رقم من القائمة، بالتتابع،
     ويرسل للمالك تلخيصاً نهائياً + ملف نصي بكل الجلسات الجديدة."""
-    ok_lines, failed, deleted = [], 0, []
+    created, failed, deleted = [], 0, []
     for rid in rids:
         db = _load()
         rec = db["records"].get(rid)
@@ -1226,13 +1278,13 @@ async def _bulk_create_additional_sessions(bot, rids: list, api_id: str, api_has
             extra = rec.setdefault("extra_sessions", [])
             extra.append({"session": result["session"], "created_at": datetime.now(timezone.utc).isoformat()})
             _save_record(rid, rec)
-            ok_lines.append(f"{phone}\n{result['session']}\n")
+            created.append({"phone": phone, "session": result["session"]})
         else:
             failed += 1
         await asyncio.sleep(2)
 
     summary = (f"✅ *اكتملت عملية الجلسات الإضافية بالجملة!*\n\n"
-               f"🆕 جلسات جديدة بنجاح: *{len(ok_lines)}*\n"
+               f"🆕 جلسات جديدة بنجاح: *{len(created)}*\n"
                f"❌ فشلت: *{failed}*\n"
                f"🗑 حُذفت نهائيًا (البوت فُقد/طُرد من جلستها): *{len(deleted)}*\n\n"
                "لم يُطرد أي شيء من الحسابات الناجحة — كل الجلسات الأصلية فيها ما زالت تعمل، "
@@ -1242,13 +1294,8 @@ async def _bulk_create_additional_sessions(bot, rids: list, api_id: str, api_has
         await bot.send_message(OWNER_ID, summary, parse_mode=ParseMode.MARKDOWN)
     except Exception:
         pass
-    if ok_lines:
-        try:
-            buf = _io.BytesIO("\n".join(ok_lines).encode("utf-8"))
-            buf.name = "extra_sessions.txt"
-            await bot.send_document(chat_id=OWNER_ID, document=buf, filename=buf.name)
-        except Exception:
-            pass
+    if created:
+        await _send_session_files(bot, created)
 
 
 async def _kick_only(rid: str, rec: dict, api_id: str, api_hash: str):
