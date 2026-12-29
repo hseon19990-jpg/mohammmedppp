@@ -926,20 +926,22 @@ async def _full_rotate(rid: str, rec: dict, api_id: str, api_hash: str):
     )
 
 
-async def _create_additional_session_raw(session_str: str, api_id: str, api_hash: str) -> dict:
-    """المنطق الخام: يُنشئ جلسة جديدة إضافية عبر آلية «ربط جهاز جديد»
-    الرسمية (ExportLoginTokenRequest من جلسة فارغة ← AcceptLoginTokenRequest
-    من الجلسة المخزَّنة) دون أي طرد لأي جلسة. يُرجع
+async def _create_additional_session_raw(session_str: str, api_id: str, api_hash: str,
+                                         twofa_password: str = "") -> dict:
+    """المنطق الخام: يُنشئ جلسة جديدة إضافية عبر آلية «ربط جهاز جديد» (QR)
+    دون أي طرد لأي جلسة، ويُدخل كلمة 2FA إن طلبها تيليجرام. يُرجع
     {"ok": bool, "session": str|None, "msg": str}."""
     try:
         from telethon import TelegramClient
         from telethon.sessions import StringSession
-        from telethon.tl.functions.auth import ExportLoginTokenRequest, AcceptLoginTokenRequest
+        from telethon.tl.functions.auth import AcceptLoginTokenRequest
+        from telethon.errors import SessionPasswordNeededError
     except ImportError:
         return {"ok": False, "status": "error", "session": None, "msg": "⚠️ مكتبة telethon غير مثبتة على هذا البوت."}
 
     old_client = None
     new_client = None
+    waiter = None
     try:
         old_client = TelegramClient(StringSession(session_str), int(api_id), api_hash)
         await asyncio.wait_for(old_client.connect(), timeout=20)
@@ -949,35 +951,36 @@ async def _create_additional_session_raw(session_str: str, api_id: str, api_hash
 
         new_client = TelegramClient(StringSession(), int(api_id), api_hash)
         await asyncio.wait_for(new_client.connect(), timeout=20)
+        qr_login = await asyncio.wait_for(new_client.qr_login(), timeout=20)
+        # نبدأ الانتظار قبل القبول حتى لا يفوتنا إشعار تيليجرام
+        waiter = asyncio.create_task(qr_login.wait(timeout=30))
+        await asyncio.sleep(0)
+        await asyncio.wait_for(old_client(AcceptLoginTokenRequest(token=qr_login.token)), timeout=15)
 
-        qr = await asyncio.wait_for(
-            new_client(ExportLoginTokenRequest(api_id=int(api_id), api_hash=api_hash, except_ids=[])),
-            timeout=15)
-        if type(qr).__name__ == "LoginTokenMigrateTo":
-            await new_client._switch_dc(qr.dc_id)
-            qr = await asyncio.wait_for(
-                new_client(ExportLoginTokenRequest(api_id=int(api_id), api_hash=api_hash, except_ids=[])),
-                timeout=15)
-
-        await asyncio.wait_for(old_client(AcceptLoginTokenRequest(token=qr.token)), timeout=15)
+        need_password = False
+        try:
+            await waiter
+        except SessionPasswordNeededError:
+            need_password = True
+        except asyncio.TimeoutError:
+            pass
 
         authorized = False
-        for _ in range(10):
-            await asyncio.sleep(2)
-            try:
-                if await asyncio.wait_for(new_client.is_user_authorized(), timeout=5):
-                    authorized = True
-                    break
-            except Exception:
-                pass
+        if not need_password:
+            authorized = await asyncio.wait_for(new_client.is_user_authorized(), timeout=10)
         if not authorized:
-            return {"ok": False, "status": "error", "session": None, "msg": "❌ لم تُفعَّل الجلسة الجديدة خلال 20 ثانية."}
+            if not twofa_password:
+                return {"ok": False, "status": "error", "session": None,
+                        "msg": "❌ الحساب يطلب كلمة 2FA وهي غير معروفة للبوت."}
+            await asyncio.wait_for(new_client.sign_in(password=twofa_password), timeout=20)
 
         return {"ok": True, "status": "ok", "session": new_client.session.save(), "msg": "✅ تم."}
     except Exception as exc:
         logger.warning("numbers additional-session failed (%s)", type(exc).__name__)
         return {"ok": False, "status": "error", "session": None, "msg": f"{type(exc).__name__}: {str(exc)[:150]}"}
     finally:
+        if waiter and not waiter.done():
+            waiter.cancel()
         for c in (old_client, new_client):
             if c:
                 try:
@@ -992,7 +995,8 @@ async def _create_additional_session(rid: str, rec: dict, api_id: str, api_hash:
     وتعرض نصًا كاملًا (Session String) للمالك."""
     phone = rec.get("phone") or rid
     back = [("🔙 رجوع", f"numn:{rid}")]
-    result = await _create_additional_session_raw(rec["session"], api_id, api_hash)
+    result = await _create_additional_session_raw(
+        rec["session"], api_id, api_hash, str(rec.get("twofa") or ""))
     if result.get("status") == "invalid":
         _delete_record(rid)
         return (
@@ -1261,7 +1265,7 @@ async def numaddses_bulk_router(update: Update, context: ContextTypes.DEFAULT_TY
 async def _bulk_create_additional_sessions(bot, rids: list, api_id: str, api_hash: str):
     """جماعي: ينشئ جلسة إضافية (بدون طرد) لكل رقم من القائمة، بالتتابع،
     ويرسل للمالك تلخيصاً نهائياً + ملف نصي بكل الجلسات الجديدة."""
-    created, failed, deleted = [], 0, []
+    created, failed, deleted, reasons = [], 0, [], []
     for rid in rids:
         db = _load()
         rec = db["records"].get(rid)
@@ -1269,7 +1273,8 @@ async def _bulk_create_additional_sessions(bot, rids: list, api_id: str, api_has
             failed += 1
             continue
         phone = rec.get("phone") or rid
-        result = await _create_additional_session_raw(rec["session"], api_id, api_hash)
+        result = await _create_additional_session_raw(
+            rec["session"], api_id, api_hash, str(rec.get("twofa") or ""))
         if result.get("status") == "invalid":
             _delete_record(rid)
             deleted.append(phone)
@@ -1281,6 +1286,7 @@ async def _bulk_create_additional_sessions(bot, rids: list, api_id: str, api_has
             created.append({"phone": phone, "session": result["session"]})
         else:
             failed += 1
+            reasons.append(f"{phone}: {result.get('msg') or '—'}")
         await asyncio.sleep(2)
 
     summary = (f"✅ *اكتملت عملية الجلسات الإضافية بالجملة!*\n\n"
@@ -1294,6 +1300,11 @@ async def _bulk_create_additional_sessions(bot, rids: list, api_id: str, api_has
         await bot.send_message(OWNER_ID, summary, parse_mode=ParseMode.MARKDOWN)
     except Exception:
         pass
+    if reasons:
+        try:
+            await bot.send_message(OWNER_ID, ("❌ أسباب الفشل:\n" + "\n".join(reasons[:20]))[:4000])
+        except Exception:
+            logger.exception("sessions: failed to send failure reasons")
     if created:
         await _send_session_files(bot, created)
 
