@@ -405,6 +405,8 @@ async def numbers_browse(update: Update, context: ContextTypes.DEFAULT_TYPE):
         (f"👥 أرقام الأعضاء ({member_n})", "numo:member"),
         ("➕ إضافة رقم يدويًا", "manadd:start"),
     ]
+    if owner_n:
+        buttons.append(("🆕 جلسات إضافية (اختيار دول/أرقام)", "numaddses_bulk:start"))
     if bulk_n:
         buttons.append((f"🚪 طرد وإعادة تعيين 2FA لكل المجهولة ({bulk_n})", "numbulkkick:confirm"))
     if exportable_n:
@@ -532,6 +534,10 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 buttons.append(("🚪 طرد كل الجلسات وإعادة تعيين 2FA", f"numkick:{rid}"))
         if rec.get("owner") and rec.get("session"):
             buttons.append(("🔁 تدوير كامل (جلسة جديدة + طرد + إلغاء القديمة)", f"numrotate:{rid}"))
+            buttons.append(("🆕 جلسة إضافية جديدة (بدون طرد أي جلسة)", f"numaddses:{rid}"))
+            extra_n = len(rec.get("extra_sessions") or [])
+            if extra_n:
+                buttons.append((f"📋 الجلسات الإضافية المحفوظة ({extra_n})", f"numsesview:{rid}:0"))
             buttons.append(("🚪 طرد الجلسات فقط", f"numkickonly:{rid}"))
             buttons.append(("📱 الأجهزة المسجلة", f"numdev:{rid}"))
             buttons.append(("✏️ تغيير الاسم", f"numrenm:{rid}"))
@@ -697,6 +703,76 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
         return
 
+    if data.startswith("numaddses:"):
+        rid = data.split(":", 1)[1]
+        rec = records.get(rid)
+        if not rec or not rec.get("session"):
+            await query.answer("لا توجد جلسة محفوظة لهذا الرقم.", show_alert=True)
+            return
+        api_id, api_hash = db.get("api_id"), db.get("api_hash")
+        if not api_id or not api_hash:
+            await query.answer("⚠️ بيانات الاتصال (API) غير محفوظة، أعد السحب.", show_alert=True)
+            return
+        await query.edit_message_text(
+            f"⏳ جارٍ إنشاء جلسة إضافية جديدة لرقم {rec.get('phone')} — الجلسة الأصلية (وأي جلسة أخرى) "
+            "تبقى تعمل كما هي، لا طرد لأي شيء...")
+        text, buttons = await _create_additional_session(rid, rec, api_id, api_hash)
+        await query.edit_message_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
+        return
+
+    if data.startswith("numsesview:"):
+        _, rid, idx_s = data.split(":")
+        rec = records.get(rid)
+        if not rec:
+            await query.answer("هذا الرقم لم يعد موجوداً.", show_alert=True)
+            return
+        extra = rec.get("extra_sessions") or []
+        idx = int(idx_s)
+        if not extra:
+            await query.answer("لا توجد جلسات إضافية محفوظة.", show_alert=True)
+            return
+        idx = max(0, min(idx, len(extra) - 1))
+        item = extra[idx]
+        nav = []
+        if idx > 0:
+            nav.append(("⬅️ السابقة", f"numsesview:{rid}:{idx - 1}"))
+        if idx < len(extra) - 1:
+            nav.append(("التالية ➡️", f"numsesview:{rid}:{idx + 1}"))
+        buttons = []
+        if nav:
+            buttons.append(nav)
+        buttons.append(("🗑 حذف هذه الجلسة من المخزون", f"numsesdel:{rid}:{idx}"))
+        buttons.append(("🔙 رجوع", f"numn:{rid}"))
+        await query.edit_message_text(
+            f"📋 *جلسة إضافية {idx + 1}/{len(extra)}* لرقم {rec.get('phone')}\n"
+            f"📅 أُنشئت: {str(item.get('created_at'))[:16]}\n\n"
+            f"`{item.get('session')}`",
+            parse_mode=ParseMode.MARKDOWN, reply_markup=kb_vertical(buttons))
+        return
+
+    if data.startswith("numsesdel:"):
+        _, rid, idx_s = data.split(":")
+        rec = records.get(rid)
+        if not rec:
+            await query.answer("هذا الرقم لم يعد موجوداً.", show_alert=True)
+            return
+        extra = rec.get("extra_sessions") or []
+        idx = int(idx_s)
+        if 0 <= idx < len(extra):
+            extra.pop(idx)
+            rec["extra_sessions"] = extra
+            _save_record(rid, rec)
+        await query.answer("🗑 حُذفت.")
+        if extra:
+            # أعد عرض أول جلسة متبقية
+            query.data = f"numsesview:{rid}:0"
+            await numbers_router(update, context)
+        else:
+            await query.edit_message_text(
+                f"🗑 حُذفت آخر جلسة إضافية محفوظة لرقم {rec.get('phone')}.",
+                reply_markup=kb_single("🔙 رجوع", f"numn:{rid}"))
+        return
+
     if data.startswith("numkickonly:"):
         rid = data.split(":", 1)[1]
         rec = records.get(rid)
@@ -795,6 +871,364 @@ async def _full_rotate(rid: str, rec: dict, api_id: str, api_hash: str):
         f"{result.get('msg', '')}",
         back,
     )
+
+
+async def _create_additional_session_raw(session_str: str, api_id: str, api_hash: str) -> dict:
+    """المنطق الخام: يُنشئ جلسة جديدة إضافية عبر آلية «ربط جهاز جديد»
+    الرسمية (ExportLoginTokenRequest من جلسة فارغة ← AcceptLoginTokenRequest
+    من الجلسة المخزَّنة) دون أي طرد لأي جلسة. يُرجع
+    {"ok": bool, "session": str|None, "msg": str}."""
+    try:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        from telethon.tl.functions.auth import ExportLoginTokenRequest, AcceptLoginTokenRequest
+    except ImportError:
+        return {"ok": False, "session": None, "msg": "⚠️ مكتبة telethon غير مثبتة على هذا البوت."}
+
+    old_client = None
+    new_client = None
+    try:
+        old_client = TelegramClient(StringSession(session_str), int(api_id), api_hash)
+        await asyncio.wait_for(old_client.connect(), timeout=20)
+        if not await asyncio.wait_for(old_client.is_user_authorized(), timeout=10):
+            return {"ok": False, "session": None, "msg": "🔒 الجلسة المخزَّنة منتهية أو أُلغيت."}
+
+        new_client = TelegramClient(StringSession(), int(api_id), api_hash)
+        await asyncio.wait_for(new_client.connect(), timeout=20)
+
+        qr = await asyncio.wait_for(
+            new_client(ExportLoginTokenRequest(api_id=int(api_id), api_hash=api_hash, except_ids=[])),
+            timeout=15)
+        if type(qr).__name__ == "LoginTokenMigrateTo":
+            await new_client._switch_dc(qr.dc_id)
+            qr = await asyncio.wait_for(
+                new_client(ExportLoginTokenRequest(api_id=int(api_id), api_hash=api_hash, except_ids=[])),
+                timeout=15)
+
+        await asyncio.wait_for(old_client(AcceptLoginTokenRequest(token=qr.token)), timeout=15)
+
+        authorized = False
+        for _ in range(10):
+            await asyncio.sleep(2)
+            try:
+                if await asyncio.wait_for(new_client.is_user_authorized(), timeout=5):
+                    authorized = True
+                    break
+            except Exception:
+                pass
+        if not authorized:
+            return {"ok": False, "session": None, "msg": "❌ لم تُفعَّل الجلسة الجديدة خلال 20 ثانية."}
+
+        return {"ok": True, "session": new_client.session.save(), "msg": "✅ تم."}
+    except Exception as exc:
+        logger.warning("numbers additional-session failed (%s)", type(exc).__name__)
+        return {"ok": False, "session": None, "msg": f"{type(exc).__name__}: {str(exc)[:150]}"}
+    finally:
+        for c in (old_client, new_client):
+            if c:
+                try:
+                    await c.disconnect()
+                except Exception:
+                    pass
+
+
+async def _create_additional_session(rid: str, rec: dict, api_id: str, api_hash: str):
+    """نسخة الاستخدام الفردي (زر «🆕 جلسة إضافية جديدة» على رقم واحد):
+    تستدعي المنطق الخام، تحفظ الجلسة الجديدة في rec['extra_sessions']،
+    وتعرض نصًا كاملًا (Session String) للمالك."""
+    phone = rec.get("phone") or rid
+    back = [("🔙 رجوع", f"numn:{rid}")]
+    result = await _create_additional_session_raw(rec["session"], api_id, api_hash)
+    if not result["ok"]:
+        return (f"❌ تعذّر إنشاء جلسة إضافية لرقم {phone}:\n{result['msg']}", back)
+
+    new_session_str = result["session"]
+    extra = rec.setdefault("extra_sessions", [])
+    extra.append({"session": new_session_str, "created_at": datetime.now(timezone.utc).isoformat()})
+    _save_record(rid, rec)
+
+    return (
+        f"✅ *أُنشئت جلسة إضافية جديدة لرقم {phone}!*\n\n"
+        "لم يُطرد أي شيء — الجلسة الأصلية (وأي جلسة أخرى على الحساب) ما زالت تعمل، "
+        "وهذه جلسة ثانية صالحة بالتوازي معها. حُفظت أيضًا هنا في مخزون الأرقام "
+        f"(📋 الجلسات الإضافية المحفوظة لهذا الرقم).\n\n"
+        "🔑 *Session String:*\n"
+        f"`{new_session_str}`",
+        back,
+    )
+
+
+# ==================== جلسات إضافية بالجملة (اختيار دول ← أرقام) ====================
+_ADDSES_PAGE = 16
+_ADDSES_SEL: Dict[int, dict] = {}  # owner_id -> {countries, csel, cpage, nums, nsel, npage, stage}
+
+
+def _addses_eligible_owner_records(records: dict) -> dict:
+    """أرقام المالك التي تملك جلسة فعالة فقط — المؤهلة لإنشاء جلسة إضافية."""
+    return {rid: r for rid, r in records.items() if r.get("owner") and str(r.get("session") or "").strip()}
+
+
+async def numaddses_bulk_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    owner_id = update.effective_user.id
+    if owner_id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    db = _load()
+    subset = _addses_eligible_owner_records(db["records"])
+    if not subset:
+        await query.answer("لا توجد أرقام مالك بجلسة فعالة الآن.", show_alert=True)
+        return
+    countries = [name for name, _ in _countries(subset)]
+    _ADDSES_SEL[owner_id] = {
+        "countries": countries, "csel": set(), "cpage": 0,
+        "nums": [], "nsel": set(), "npage": 0, "stage": "countries",
+    }
+    await query.answer()
+    await _show_addses_countries(update, context, owner_id)
+
+
+async def _show_addses_countries(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int):
+    state = _ADDSES_SEL.get(owner_id)
+    if not state:
+        return
+    countries, csel, page = state["countries"], state["csel"], state["cpage"]
+    pages = max(1, -(-len(countries) // _ADDSES_PAGE))
+    page = max(0, min(page, pages - 1))
+    state["cpage"] = page
+    chunk = countries[page * _ADDSES_PAGE:(page + 1) * _ADDSES_PAGE]
+    rows = []
+    for i, name in enumerate(chunk):
+        idx = page * _ADDSES_PAGE + i
+        mark = "☑️" if name in csel else "⬜️"
+        rows.append((f"{mark} {name}", f"numaddses_bulk:ctoggle:{idx}"))
+    nav = []
+    if page > 0:
+        nav.append(("◀️ السابق", f"numaddses_bulk:cpage:{page - 1}"))
+    if page + 1 < pages:
+        nav.append(("التالي ▶️", f"numaddses_bulk:cpage:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([("✅ تحديد كل الدول", "numaddses_bulk:call"), ("◻️ إلغاء الكل", "numaddses_bulk:cnone")])
+    rows.append((f"➡️ متابعة إلى الأرقام ({len(csel)} دولة مُحدَّدة)", "numaddses_bulk:cnext"))
+    rows.append(("❌ إلغاء", "numaddses_bulk:cancel"))
+    text = (f"🌍 *اختر دولة واحدة أو أكثر*\\n\\n"
+            f"صفحة {page + 1}/{pages} — مُحدَّد حالياً: *{len(csel)}* دولة\\n\\n"
+            "أشّر ✅ على الدول التي تريدها، ثم اضغط «متابعة».")
+    await query_edit(update, text, kb_vertical(rows))
+
+
+async def _show_addses_numbers(update: Update, context: ContextTypes.DEFAULT_TYPE, owner_id: int):
+    state = _ADDSES_SEL.get(owner_id)
+    if not state:
+        return
+    nums, nsel, page = state["nums"], state["nsel"], state["npage"]
+    pages = max(1, -(-len(nums) // _ADDSES_PAGE))
+    page = max(0, min(page, pages - 1))
+    state["npage"] = page
+    db = _load()
+    records = db["records"]
+    chunk = nums[page * _ADDSES_PAGE:(page + 1) * _ADDSES_PAGE]
+    rows = []
+    for rid in chunk:
+        rec = records.get(rid) or {}
+        mark = "☑️" if rid in nsel else "⬜️"
+        label = f"{rec.get('phone') or rid} — {rec.get('country') or '🌍'}"[:60]
+        rows.append((f"{mark} {label}", f"numaddses_bulk:ntoggle:{rid}"))
+    nav = []
+    if page > 0:
+        nav.append(("◀️ السابق", f"numaddses_bulk:npage:{page - 1}"))
+    if page + 1 < pages:
+        nav.append(("التالي ▶️", f"numaddses_bulk:npage:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([("✅ تحديد كل الأرقام", "numaddses_bulk:nall"), ("◻️ إلغاء الكل", "numaddses_bulk:nnone")])
+    rows.append([("⬅️ رجوع للدول", "numaddses_bulk:nback")])
+    rows.append((f"▶️ تنفيذ ({len(nsel)} رقم مُحدَّد)", "numaddses_bulk:confirm"))
+    rows.append(("❌ إلغاء", "numaddses_bulk:cancel"))
+    text = (f"📱 *اختر رقمًا واحدًا أو أكثر*\\n\\n"
+            f"الإجمالي ضمن الدول المختارة: *{len(nums)}* رقم — صفحة {page + 1}/{pages}\\n"
+            f"مُحدَّد حالياً: *{len(nsel)}*\\n\\n"
+            "أشّر ✅ على الأرقام التي تريدها (أو «تحديد كل الأرقام»)، ثم «تنفيذ».")
+    await query_edit(update, text, kb_vertical(rows))
+
+
+async def query_edit(update: Update, text: str, markup) -> None:
+    query = update.callback_query
+    await query.edit_message_text(text.replace("\\n", "\n"), parse_mode=ParseMode.MARKDOWN, reply_markup=markup)
+
+
+async def numaddses_bulk_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    owner_id = update.effective_user.id
+    if owner_id != OWNER_ID:
+        await query.answer("🚫 مالك فقط.", show_alert=True)
+        return
+    data = query.data
+    state = _ADDSES_SEL.get(owner_id)
+
+    if data == "numaddses_bulk:cancel":
+        _ADDSES_SEL.pop(owner_id, None)
+        await query.answer()
+        await numbers_browse(update, context)
+        return
+
+    if data == "numaddses_bulk:start":
+        await numaddses_bulk_start(update, context)
+        return
+
+    if not state:
+        await query.answer("⚠️ انتهت صلاحية هذا التدفق، ابدأ من جديد.", show_alert=True)
+        return
+
+    if data.startswith("numaddses_bulk:ctoggle:"):
+        idx = int(data.rsplit(":", 1)[1])
+        if 0 <= idx < len(state["countries"]):
+            name = state["countries"][idx]
+            state["csel"].symmetric_difference_update({name})
+        await query.answer()
+        await _show_addses_countries(update, context, owner_id)
+        return
+
+    if data.startswith("numaddses_bulk:cpage:"):
+        state["cpage"] = int(data.rsplit(":", 1)[1])
+        await query.answer()
+        await _show_addses_countries(update, context, owner_id)
+        return
+
+    if data == "numaddses_bulk:call":
+        state["csel"] = set(state["countries"])
+        await query.answer()
+        await _show_addses_countries(update, context, owner_id)
+        return
+
+    if data == "numaddses_bulk:cnone":
+        state["csel"] = set()
+        await query.answer()
+        await _show_addses_countries(update, context, owner_id)
+        return
+
+    if data == "numaddses_bulk:cnext":
+        if not state["csel"]:
+            await query.answer("اختر دولة واحدة على الأقل.", show_alert=True)
+            return
+        db = _load()
+        subset = _addses_eligible_owner_records(db["records"])
+        nums = sorted(
+            (rid for rid, r in subset.items() if (r.get("country") or "🌍 غير معروفة") in state["csel"]),
+            key=lambda rid: str(subset[rid].get("phone") or ""))
+        state["nums"] = nums
+        state["nsel"] = set()
+        state["npage"] = 0
+        state["stage"] = "numbers"
+        await query.answer()
+        await _show_addses_numbers(update, context, owner_id)
+        return
+
+    if data.startswith("numaddses_bulk:ntoggle:"):
+        rid = data.split(":", 2)[2]
+        state["nsel"].symmetric_difference_update({rid})
+        await query.answer()
+        await _show_addses_numbers(update, context, owner_id)
+        return
+
+    if data.startswith("numaddses_bulk:npage:"):
+        state["npage"] = int(data.rsplit(":", 1)[1])
+        await query.answer()
+        await _show_addses_numbers(update, context, owner_id)
+        return
+
+    if data == "numaddses_bulk:nall":
+        state["nsel"] = set(state["nums"])
+        await query.answer()
+        await _show_addses_numbers(update, context, owner_id)
+        return
+
+    if data == "numaddses_bulk:nnone":
+        state["nsel"] = set()
+        await query.answer()
+        await _show_addses_numbers(update, context, owner_id)
+        return
+
+    if data == "numaddses_bulk:nback":
+        state["stage"] = "countries"
+        await query.answer()
+        await _show_addses_countries(update, context, owner_id)
+        return
+
+    if data == "numaddses_bulk:confirm":
+        if not state["nsel"]:
+            await query.answer("اختر رقمًا واحدًا على الأقل.", show_alert=True)
+            return
+        await query.answer()
+        n = len(state["nsel"])
+        await query.edit_message_text(
+            f"❓ سيُنشأ جلسة إضافية جديدة لكل من *{n}* رقم محدَّد، بدون طرد أي جلسة حالية "
+            "على أي منها (الجلسة الأصلية تبقى تعمل، وتصبح جلستين بالتوازي لكل رقم).\n\n"
+            "العملية تعمل بالخلفية وقد تستغرق عدة دقائق، وستصلك رسالة تلخيصية مع كل الجلسات "
+            "الجديدة عند الانتهاء.",
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=kb_vertical([
+                ("✅ نعم، نفّذ للكل", "numaddses_bulk:go"),
+                ("❌ إلغاء", "numaddses_bulk:cancel"),
+            ]))
+        return
+
+    if data == "numaddses_bulk:go":
+        rids = list(state["nsel"])
+        db = _load()
+        api_id, api_hash = db.get("api_id"), db.get("api_hash")
+        _ADDSES_SEL.pop(owner_id, None)
+        if not api_id or not api_hash:
+            await query.answer()
+            await query.edit_message_text("⚠️ بيانات الاتصال (API) غير محفوظة، أعد السحب.",
+                                          reply_markup=kb_single("🔙 الأرقام", "numbers_browse"))
+            return
+        await query.answer()
+        await query.edit_message_text(
+            f"⏳ بدأت العملية بالخلفية لـ *{len(rids)}* رقم. ستصلك رسالة تلخيصية هنا عند الانتهاء.",
+            parse_mode=ParseMode.MARKDOWN)
+        asyncio.create_task(_bulk_create_additional_sessions(context.bot, rids, api_id, api_hash))
+        return
+
+
+async def _bulk_create_additional_sessions(bot, rids: list, api_id: str, api_hash: str):
+    """جماعي: ينشئ جلسة إضافية (بدون طرد) لكل رقم من القائمة، بالتتابع،
+    ويرسل للمالك تلخيصاً نهائياً + ملف نصي بكل الجلسات الجديدة."""
+    ok_lines, failed = [], 0
+    for rid in rids:
+        db = _load()
+        rec = db["records"].get(rid)
+        if not rec or not rec.get("session"):
+            failed += 1
+            continue
+        phone = rec.get("phone") or rid
+        result = await _create_additional_session_raw(rec["session"], api_id, api_hash)
+        if result["ok"]:
+            extra = rec.setdefault("extra_sessions", [])
+            extra.append({"session": result["session"], "created_at": datetime.now(timezone.utc).isoformat()})
+            _save_record(rid, rec)
+            ok_lines.append(f"{phone}\n{result['session']}\n")
+        else:
+            failed += 1
+        await asyncio.sleep(2)
+
+    summary = (f"✅ *اكتملت عملية الجلسات الإضافية بالجملة!*\n\n"
+               f"🆕 جلسات جديدة بنجاح: *{len(ok_lines)}*\n"
+               f"❌ فشلت: *{failed}*\n\n"
+               "لم يُطرد أي شيء من أي حساب — كل الجلسات الأصلية ما زالت تعمل، "
+               "والجلسات الجديدة محفوظة أيضًا في مخزون الأرقام لكل رقم.")
+    try:
+        await bot.send_message(OWNER_ID, summary, parse_mode=ParseMode.MARKDOWN)
+    except Exception:
+        pass
+    if ok_lines:
+        try:
+            buf = _io.BytesIO("\n".join(ok_lines).encode("utf-8"))
+            buf.name = "extra_sessions.txt"
+            await bot.send_document(chat_id=OWNER_ID, document=buf, filename=buf.name)
+        except Exception:
+            pass
 
 
 async def _kick_only(rid: str, rec: dict, api_id: str, api_hash: str):
