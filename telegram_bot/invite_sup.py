@@ -11,8 +11,8 @@
   • الهدية الأسبوعية: نافذة 7×24 ساعة متحركة تبدأ من أول بيع مقبول، بهدف مبيعات يحدده المالك.
 
 فحص المشرف (للمالك) يعرض لكل فترة (اليوم / أسبوع / شهر / شهرين / 6 أشهر):
-  • عدد المنضمين في الفترة، وعدد الحسابات التي باعوها (مقبول / قيد المراجعة / مرفوض).
-  • قائمة المنضمين مرتّبة من الأكثر بيعاً إلى الأقل.
+  • عدد المنضمين في الفترة، وعدد من باعوا منهم (مقبول / قيد المراجعة / مرفوض).
+  • قائمة المنضمين مرتّبة البائعون أولاً.
 """
 
 from telegram_bot.core import *
@@ -256,47 +256,42 @@ def _invitee_entries(ud: dict) -> Tuple[Dict[str, dict], str]:
     return entries, label
 
 
-def _invitee_counts(uid: int, since: Optional[datetime] = None, until: Optional[datetime] = None) -> dict:
-    """الحسابات التي باعها العضو: مقبول / قيد المراجعة / مرفوض.
-    مع since: تُحتسب فقط المبيعات التي وقتها داخل النافذة."""
-    entries, label = _invitee_entries(get_user(uid))
-    counts = {"accepted": 0, "pending": 0, "rejected": 0}
-    for e in entries.values():
-        if (since is not None or until is not None) and e["at"] is None:
+def _first_sale(entries: Dict[str, dict], statuses=("accepted", "pending", "rejected")) -> Tuple[bool, Optional[datetime]]:
+    """هل باع العضو، ومتى كان أول بيع له. العضو يُحسب مرة واحدة مهما باع."""
+    sales = [e for e in entries.values() if e["status"] in statuses]
+    times = [e["at"] for e in sales if e["at"] is not None]
+    return bool(sales), min(times) if times else None
+
+
+def _sales_report(db: dict, sid: int, since: Optional[datetime] = None, until: Optional[datetime] = None) -> dict:
+    """joined = من انضم داخل النافذة، sold = من كان أول بيع له داخلها (عضو واحد = بيع واحد).
+    بدون since/until: الكلي منذ البداية."""
+    def inside(moment: Optional[datetime]) -> bool:
+        if since is None and until is None:
+            return True
+        return bool(moment and (since is None or moment >= since) and (until is None or moment < until))
+
+    rows = []
+    joined = sold = 0
+    for uid, info in db["invitees"].items():
+        if str(info.get("sup")) != str(sid):
             continue
-        if (since is not None and e["at"] < since) or (until is not None and e["at"] >= until):
-            continue
-        counts[e["status"]] += 1
-    counts["sold"] = counts["accepted"] + counts["pending"] + counts["rejected"]
-    counts["label"] = label
-    return counts
+        entries, label = _invitee_entries(get_user(int(uid)))
+        has_sale, first_at = _first_sale(entries)
+        joined_in = inside(_invitee_joined_at(info))
+        sold_in = has_sale and inside(first_at)
+        joined += joined_in
+        sold += sold_in
+        if joined_in or sold_in:
+            rows.append((int(uid), {"label": label, "sold": int(sold_in)}))
+    rows.sort(key=lambda r: (-r[1]["sold"], r[0]))
+    return {"joined": joined, "sold": sold, "rows": rows}
 
 
 def _period_report(db: dict, sid: int, key: str) -> dict:
-    """نافذة متحركة: آخر N×24 ساعة من الآن. المنضمون = من انضم داخل النافذة،
-    والمبيعات = ما بيع داخل النافذة من كل منضمي المشرف. rows مرتبة من الأكثر بيعاً."""
+    """نافذة متحركة: آخر N×24 ساعة من الآن."""
     since = _utcnow() - timedelta(hours=24 * PERIODS[key][1])
-    rows = []
-    joined = 0
-    for uid, info in db["invitees"].items():
-        if info.get("sup") != sid:
-            continue
-        moment = _invitee_joined_at(info)
-        joined_in = bool(moment and moment >= since)
-        counts = _invitee_counts(int(uid), since)
-        if joined_in:
-            joined += 1
-        if joined_in or counts["sold"]:
-            rows.append((int(uid), counts))
-    rows.sort(key=lambda r: (-r[1]["sold"], -r[1]["accepted"], r[0]))
-    return {
-        "start": _fmt_iraq(since), "joined": joined, "rows": rows,
-        "sold": sum(c["sold"] for _, c in rows),
-        "accepted": sum(c["accepted"] for _, c in rows),
-        "pending": sum(c["pending"] for _, c in rows),
-        "rejected": sum(c["rejected"] for _, c in rows),
-        "sellers": sum(1 for _, c in rows if c["sold"] > 0),
-    }
+    return {"start": _fmt_iraq(since), **_sales_report(db, sid, since)}
 
 
 # ==================== الهدايا التلقائية / اليدوية ====================
@@ -412,8 +407,9 @@ async def invsup_gift_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             for uid, _inv in invs:
                 ud = users.get(uid)
                 if isinstance(ud, dict):
-                    sales += [e["at"] for e in _invitee_entries(ud)[0].values()
-                              if e["status"] == "accepted" and e["at"] and e["at"] >= since]
+                    _sold, first_at = _first_sale(_invitee_entries(ud)[0], ("accepted",))
+                    if first_at and first_at >= since:
+                        sales.append(first_at)
             sales.sort()
             for start, _end, count in _advance_window(g, "w", 24 * 7, since, now, sales, gs["weekly_target"]):
                 events.append((sid, "weekly", gs["weekly_amount"], mode, count, start))
@@ -430,7 +426,7 @@ async def invsup_gift_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     _invsup_save(db)   # نحفظ الحالة قبل الصرف حتى لا يتكرر أبداً
     for sid, kind, amount, mode, count, start in events:
         name = "هدية الهدف اليومي (24 ساعة)" if kind == "daily" else "الهدية الأسبوعية (7 أيام)"
-        what = f"انضم {count}" if kind == "daily" else f"بيع {count} حساباً مقبولاً"
+        what = f"انضم {count}" if kind == "daily" else f"باع {count} من المنضمين"
         if mode == "auto":
             _credit_gift(int(sid), amount, f"{name}")
             await _safe_send(context, int(sid),
@@ -448,10 +444,6 @@ async def invsup_gift_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                              "⏳ سيسلّمك المالك هديتك قريباً.")
 
 
-def _breakdown(rep: dict) -> str:
-    return f"✅ مقبول {rep['accepted']} | ⏳ قيد المراجعة {rep['pending']} | ❌ مرفوض {rep['rejected']}"
-
-
 # ==================== لوحة المشرف ====================
 async def invsup_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -465,15 +457,14 @@ async def invsup_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bot_username = (await context.bot.get_me()).username
     link = invsup_link(bot_username, info["code"])
     today = await asyncio.to_thread(_period_report, db, uid, "d1")
-    total = await asyncio.to_thread(_period_report, db, uid, "m6")
+    total = await asyncio.to_thread(_sales_report, db, uid)
     text = (
         "🔗 <b>رابط المشرفين</b>\n\n"
         "شارك هذا الرابط مع الأشخاص الجدد:\n"
         f"<code>{link}</code>\n\n"
         "ℹ️ من يدخل عبر رابطك لا يحتاج لتفعيل البوت الأول، يكفيه الانضمام للقنوات الإجبارية.\n\n"
-        f"📅 <b>آخر 24 ساعة</b>: انضم <b>{today['joined']}</b> | باعوا <b>{today['sold']}</b> حساباً\n"
-        f"🗓 <b>آخر 6 أشهر</b>: انضم <b>{total['joined']}</b> | باعوا <b>{total['sold']}</b> حساباً\n"
-        f"   {_breakdown(total)}"
+        f"📅 <b>اليوم (آخر 24 ساعة)</b>: انضم <b>{today['joined']}</b> | باع <b>{today['sold']}</b>\n"
+        f"🗓 <b>الكلي</b>: انضم <b>{total['joined']}</b> | باع <b>{total['sold']}</b>"
     )
     text += _gift_progress_text(str(uid), info, db)
     if not cfg["enabled"]:
@@ -565,21 +556,6 @@ async def invsup_plan_daily(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------- شهر المتطوع الشهري: كل 720 ساعة من أول عضو يجلبه ----------
-def _window_stats(db: dict, sid: str, start: datetime, end: datetime) -> dict:
-    joined = sellers = acc = pend = rej = 0
-    for uid, inv in db["invitees"].items():
-        if str(inv.get("sup")) != sid:
-            continue
-        moment = _invitee_joined_at(inv)
-        if not (moment and start <= moment < end):
-            continue
-        joined += 1
-        c = _invitee_counts(int(uid), start, end)
-        sellers += 1 if c["sold"] else 0
-        acc += c["accepted"]; pend += c["pending"]; rej += c["rejected"]
-    return {"joined": joined, "sellers": sellers, "accepted": acc, "pending": pend, "rejected": rej}
-
-
 async def invsup_monthly_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """يرسل للمالك تقريراً عند انقضاء كل شهر (ساعات الشهر) للمتطوعين بالنظام الشهري.
     يبدأ الشهر الأول لحظة جلب أول عضو، وكل شهر بعده يبدأ فور انتهاء السابق."""
@@ -609,7 +585,7 @@ async def invsup_monthly_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             changed = True
         while now >= start + hours:
             end = start + hours
-            events.append((sid, int(m.get("idx", 1)), start, end, _window_stats(db, sid, start, end)))
+            events.append((sid, int(m.get("idx", 1)), start, end, _sales_report(db, int(sid), start, end)))
             m["idx"] = int(m.get("idx", 1)) + 1
             start = end
             m["start"] = start.isoformat()
@@ -630,8 +606,7 @@ async def invsup_monthly_job(context: ContextTypes.DEFAULT_TYPE) -> None:
             f"👤 المشرف: <code>{sid}</code>\n"
             f"🗓 الشهر رقم <b>{idx}</b> ({_fmt_iraq(start)} ← {_fmt_iraq(end)})\n\n"
             f"👥 الأعضاء الذين جلبهم: <b>{st['joined']}</b> من <b>{need}</b> مطلوب\n"
-            f"🧑‍💼 منهم باعوا: <b>{st['sellers']}</b>\n"
-            f"📧 الحسابات: ✅ {st['accepted']} | ⏳ {st['pending']} | ❌ {st['rejected']}\n\n"
+            f"💰 المباع خلال الشهر: <b>{st['sold']}</b>\n\n"
             f"{state}\n"
             f"💰 الأرباح المقدرة: <b>${_num(usd)}</b> ≈ <b>{iqd:,}</b> دينار عراقي\n"
             f"ℹ️ سلّم المبلغ يدوياً. الدينار تقريبي بحسب سعر الصرف."))
@@ -727,7 +702,8 @@ async def invsup_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = []
     for sid in sorted(db["supervisors"], key=int):
         rep = _period_report(db, int(sid), "d1")
-        lines.append(f"• <code>{sid}</code> — انضم {rep['joined']} | باعوا {rep['sold']}")
+        total = _sales_report(db, int(sid))
+        lines.append(f"• <code>{sid}</code> — انضم {rep['joined']} | باع اليوم {rep['sold']} | الكلي {total['sold']}")
     text = (
         "🎟 <b>مشرفو الدعوة</b>\n\n"
         f"الحالة: <b>{'مفعّل' if cfg['enabled'] else 'متوقف'}</b>\n"
@@ -883,7 +859,7 @@ async def invsup_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
 GIFT_SETTING_LABELS = {
     "gift_target": ("🎯 هدف المنضمين (24 ساعة)", int, "عدد المنضمين المطلوب خلال 24 ساعة"),
     "gift_amount": ("💰 هدية الهدف ($)", float, "مبلغ هدية الهدف بالدولار"),
-    "weekly_target": ("📆 هدف الأسبوع (مبيعات)", int, "عدد الحسابات المقبولة المطلوبة خلال 7 أيام"),
+    "weekly_target": ("📆 هدف الأسبوع (بائعين)", int, "عدد المنضمين الذين يبيعون لأول مرة خلال 7 أيام"),
     "weekly_amount": ("🎁 هدية الأسبوع ($)", float, "مبلغ الهدية الأسبوعية بالدولار (0 = متوقفة)"),
 }
 
@@ -904,7 +880,7 @@ async def invsup_gifts_screen(update: Update, context: ContextTypes.DEFAULT_TYPE
     text = (
         "🎁 <b>هدايا المشرفين</b>\n\n"
         f"🎯 هدية الهدف: <b>{gs['gift_target']}</b> منضم خلال 24 ساعة ← <b>${gs['gift_amount']:.2f}</b>\n"
-        f"📆 الهدية الأسبوعية: <b>{gs['weekly_target']}</b> حساب مقبول خلال 7 أيام ← "
+        f"📆 الهدية الأسبوعية: <b>{gs['weekly_target']}</b> بائع جديد خلال 7 أيام ← "
         f"<b>${gs['weekly_amount']:.2f}</b>{' (متوقفة)' if gs['weekly_amount'] <= 0 else ''}\n\n"
         "⏱ العدّ بنظام 24 ساعة متحرك: تبدأ المدة من لحظة انضمام أول عضو (والأسبوعية من أول بيع مقبول) "
         "وتنتهي بعد 24 ساعة (أو 7×24)، ثم تبدأ مدة جديدة عند أول انضمام بعدها.\n\n"
@@ -987,8 +963,8 @@ async def invsup_inspect_menu(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     await query.edit_message_text(
         "🔍 <b>فحص مشرفي الدعوة</b>\n\n"
-        "👤 <b>فحص مشرف</b>: اختر المشرف ثم الفترة، فترى عدد المنضمين وعدد الحسابات التي باعوها، "
-        "ثم تفلتر المنضمين من الأكثر بيعاً.\n"
+        "👤 <b>فحص مشرف</b>: اختر المشرف ثم الفترة، فترى عدد المنضمين وعدد من باعوا منهم، "
+        "ثم تفلتر المنضمين البائعين أولاً.\n"
         "📊 <b>فحص عام</b>: كل المشرفين لفترة تختارها، مرتبين بحسب المبيعات.",
         parse_mode=ParseMode.HTML,
         reply_markup=kb_vertical([("👤 فحص مشرف", "invsup_insp3"), ("📊 فحص عام", "invsup_insp1"),
@@ -1032,10 +1008,8 @@ async def invsup_inspect_person(update: Update, context: ContextTypes.DEFAULT_TY
         f"🗓 عُيّن: {html.escape(str(info.get('added_at', ''))[:10])}\n"
         f"📅 الفترة: <b>{PERIODS[key][0]}</b> (من {rep['start']})\n\n"
         f"👥 المنضمون: <b>{rep['joined']}</b>\n"
-        f"📧 الحسابات التي باعوها: <b>{rep['sold']}</b>\n"
-        f"   {_breakdown(rep)}\n"
-        f"🧑‍💼 منضمون باعوا فعلاً: <b>{rep['sellers']}</b> من {rep['joined']}\n\n"
-        "ℹ️ الفترات بنظام 24 ساعة متحرك من لحظة الفحص (وليس من منتصف الليل): المنضمون = من انضم داخل الفترة، والمبيعات = ما بيع داخلها."
+        f"💰 المباع: <b>{rep['sold']}</b>\n\n"
+        "ℹ️ الفترات آخر N×24 ساعة من لحظة الفحص. كل عضو يُحسب بيعاً مرة واحدة، بتاريخ أول بيع له."
     )
     await query.edit_message_text(
         text, parse_mode=ParseMode.HTML,
@@ -1046,7 +1020,7 @@ async def invsup_inspect_person(update: Update, context: ContextTypes.DEFAULT_TY
 
 
 async def invsup_inspect_filter(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """invsup_f:<sid>:<period>:<page> — المنضمون مرتبين من الأكثر بيعاً إلى الأقل."""
+    """invsup_f:<sid>:<period>:<page> — المنضمون مرتبين البائعون أولاً."""
     query = update.callback_query
     _, sid, key, page_raw = query.data.split(":")
     db = _invsup_load()
@@ -1061,10 +1035,9 @@ async def invsup_inspect_filter(update: Update, context: ContextTypes.DEFAULT_TY
     lines = []
     for n, (uid, c) in enumerate(chunk, page * FILTER_PAGE_SIZE + 1):
         who = f"<code>{uid}</code>" + (f" {html.escape(c['label'])}" if c["label"] else "")
-        lines.append(f"{n}. {who} — <b>{c['sold']}</b> إيميل"
-                     + (f" (✅ {c['accepted']})" if c["sold"] else ""))
+        lines.append(f"{n}. {who} — " + ("✅ باع" if c["sold"] else "لم يبع"))
     text = (f"👥 <b>منضمو <code>{sid}</code></b> — {PERIODS[key][0]}\n"
-            f"المنضمون {rep['joined']} | الحسابات المباعة {rep['sold']} — مرتبة من الأعلى إلى الأقل\n\n"
+            f"المنضمون {rep['joined']} | المباع {rep['sold']} — البائعون أولاً\n\n"
             + ("\n".join(lines) if lines else "<i>لا يوجد منضمون في هذه الفترة</i>")
             + (f"\n\nصفحة {page + 1}/{pages}" if pages > 1 else ""))
     nav = []
