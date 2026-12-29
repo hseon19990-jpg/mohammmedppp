@@ -534,7 +534,8 @@ async def numbers_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 buttons.append(("🚪 طرد كل الجلسات وإعادة تعيين 2FA", f"numkick:{rid}"))
         if rec.get("owner") and rec.get("session"):
             buttons.append(("🔁 تدوير كامل (جلسة جديدة + طرد + إلغاء القديمة)", f"numrotate:{rid}"))
-            buttons.append(("🆕 جلسة إضافية جديدة (بدون طرد أي جلسة)", f"numaddses:{rid}"))
+            if twofa:  # الإنشاء الإضافي مقيَّد بالحسابات ذات 2FA معروفة فقط
+                buttons.append(("🆕 جلسة إضافية جديدة (بدون طرد أي جلسة)", f"numaddses:{rid}"))
             extra_n = len(rec.get("extra_sessions") or [])
             if extra_n:
                 buttons.append((f"📋 الجلسات الإضافية المحفوظة ({extra_n})", f"numsesview:{rid}:0"))
@@ -883,7 +884,7 @@ async def _create_additional_session_raw(session_str: str, api_id: str, api_hash
         from telethon.sessions import StringSession
         from telethon.tl.functions.auth import ExportLoginTokenRequest, AcceptLoginTokenRequest
     except ImportError:
-        return {"ok": False, "session": None, "msg": "⚠️ مكتبة telethon غير مثبتة على هذا البوت."}
+        return {"ok": False, "status": "error", "session": None, "msg": "⚠️ مكتبة telethon غير مثبتة على هذا البوت."}
 
     old_client = None
     new_client = None
@@ -891,7 +892,8 @@ async def _create_additional_session_raw(session_str: str, api_id: str, api_hash
         old_client = TelegramClient(StringSession(session_str), int(api_id), api_hash)
         await asyncio.wait_for(old_client.connect(), timeout=20)
         if not await asyncio.wait_for(old_client.is_user_authorized(), timeout=10):
-            return {"ok": False, "session": None, "msg": "🔒 الجلسة المخزَّنة منتهية أو أُلغيت."}
+            return {"ok": False, "status": "invalid", "session": None,
+                    "msg": "🔒 البوت فقد/طُرد من هذه الجلسة — لم تعد مصرَّحة."}
 
         new_client = TelegramClient(StringSession(), int(api_id), api_hash)
         await asyncio.wait_for(new_client.connect(), timeout=20)
@@ -917,12 +919,12 @@ async def _create_additional_session_raw(session_str: str, api_id: str, api_hash
             except Exception:
                 pass
         if not authorized:
-            return {"ok": False, "session": None, "msg": "❌ لم تُفعَّل الجلسة الجديدة خلال 20 ثانية."}
+            return {"ok": False, "status": "error", "session": None, "msg": "❌ لم تُفعَّل الجلسة الجديدة خلال 20 ثانية."}
 
-        return {"ok": True, "session": new_client.session.save(), "msg": "✅ تم."}
+        return {"ok": True, "status": "ok", "session": new_client.session.save(), "msg": "✅ تم."}
     except Exception as exc:
         logger.warning("numbers additional-session failed (%s)", type(exc).__name__)
-        return {"ok": False, "session": None, "msg": f"{type(exc).__name__}: {str(exc)[:150]}"}
+        return {"ok": False, "status": "error", "session": None, "msg": f"{type(exc).__name__}: {str(exc)[:150]}"}
     finally:
         for c in (old_client, new_client):
             if c:
@@ -939,6 +941,13 @@ async def _create_additional_session(rid: str, rec: dict, api_id: str, api_hash:
     phone = rec.get("phone") or rid
     back = [("🔙 رجوع", f"numn:{rid}")]
     result = await _create_additional_session_raw(rec["session"], api_id, api_hash)
+    if result.get("status") == "invalid":
+        _delete_record(rid)
+        return (
+            f"🗑 البوت فُقد/طُرد من جلسة رقم {phone} — تم حذف هذا الرقم نهائيًا من مخزون الأرقام، "
+            "لا داعي لإبقاء سجل بجلسة ميتة.",
+            [("🔙 الأرقام", "numbers_browse")],
+        )
     if not result["ok"]:
         return (f"❌ تعذّر إنشاء جلسة إضافية لرقم {phone}:\n{result['msg']}", back)
 
@@ -964,8 +973,13 @@ _ADDSES_SEL: Dict[int, dict] = {}  # owner_id -> {countries, csel, cpage, nums, 
 
 
 def _addses_eligible_owner_records(records: dict) -> dict:
-    """أرقام المالك التي تملك جلسة فعالة فقط — المؤهلة لإنشاء جلسة إضافية."""
-    return {rid: r for rid, r in records.items() if r.get("owner") and str(r.get("session") or "").strip()}
+    """أرقام المالك المؤهلة لإنشاء جلسة إضافية: يجب أن تملك جلسة فعالة
+    *و* كلمة 2FA معروفة لدى البوت — لا تُنشأ جلسات إضافية لحسابات 2FA
+    مجهولة الكلمة."""
+    return {
+        rid: r for rid, r in records.items()
+        if r.get("owner") and str(r.get("session") or "").strip() and str(r.get("twofa") or "").strip()
+    }
 
 
 async def numaddses_bulk_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1195,7 +1209,7 @@ async def numaddses_bulk_router(update: Update, context: ContextTypes.DEFAULT_TY
 async def _bulk_create_additional_sessions(bot, rids: list, api_id: str, api_hash: str):
     """جماعي: ينشئ جلسة إضافية (بدون طرد) لكل رقم من القائمة، بالتتابع،
     ويرسل للمالك تلخيصاً نهائياً + ملف نصي بكل الجلسات الجديدة."""
-    ok_lines, failed = [], 0
+    ok_lines, failed, deleted = [], 0, []
     for rid in rids:
         db = _load()
         rec = db["records"].get(rid)
@@ -1204,6 +1218,10 @@ async def _bulk_create_additional_sessions(bot, rids: list, api_id: str, api_has
             continue
         phone = rec.get("phone") or rid
         result = await _create_additional_session_raw(rec["session"], api_id, api_hash)
+        if result.get("status") == "invalid":
+            _delete_record(rid)
+            deleted.append(phone)
+            continue
         if result["ok"]:
             extra = rec.setdefault("extra_sessions", [])
             extra.append({"session": result["session"], "created_at": datetime.now(timezone.utc).isoformat()})
@@ -1215,9 +1233,11 @@ async def _bulk_create_additional_sessions(bot, rids: list, api_id: str, api_has
 
     summary = (f"✅ *اكتملت عملية الجلسات الإضافية بالجملة!*\n\n"
                f"🆕 جلسات جديدة بنجاح: *{len(ok_lines)}*\n"
-               f"❌ فشلت: *{failed}*\n\n"
-               "لم يُطرد أي شيء من أي حساب — كل الجلسات الأصلية ما زالت تعمل، "
-               "والجلسات الجديدة محفوظة أيضًا في مخزون الأرقام لكل رقم.")
+               f"❌ فشلت: *{failed}*\n"
+               f"🗑 حُذفت نهائيًا (البوت فُقد/طُرد من جلستها): *{len(deleted)}*\n\n"
+               "لم يُطرد أي شيء من الحسابات الناجحة — كل الجلسات الأصلية فيها ما زالت تعمل، "
+               "والجلسات الجديدة محفوظة أيضًا في مخزون الأرقام لكل رقم."
+               + (("\n\nالأرقام المحذوفة: " + ", ".join(deleted[:30])) if deleted else ""))
     try:
         await bot.send_message(OWNER_ID, summary, parse_mode=ParseMode.MARKDOWN)
     except Exception:
@@ -1401,6 +1421,14 @@ async def _fetch_code_screen(rid: str, rec: dict, api_id: str, api_hash: str):
 def _save_record(rid: str, rec: dict) -> None:
     db = _load()
     db["records"][rid] = rec
+    _save(db)
+
+
+def _delete_record(rid: str) -> None:
+    """حذف نهائي للرقم من مخزون الأرقام — يُستخدم عندما يكتشف البوت أنه فُقد
+    أو طُرد من جلسة الحساب، فلا داعي لإبقائه كسجل ميت."""
+    db = _load()
+    db["records"].pop(rid, None)
     _save(db)
 
 
