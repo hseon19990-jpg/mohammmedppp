@@ -1042,6 +1042,7 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("🌐 API مواقع الرشق", "smm_adm_pn"),
         ("🛡 حماية الإحالات والنجوم", "rg_panel"),
         ("📱 الأرقام", "numbers_browse"),
+        ("🎁 إرسال هدية بالنجوم", "gft:menu"),
         ("🔑 رمز ربط بوت خارجي (Nshr)", "nshr_key_settings"),
         ("💰 خصم/منح نقاط", "points_management"),
         ("🔙 القائمة الرئيسية", "main_menu")

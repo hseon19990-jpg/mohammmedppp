@@ -17,6 +17,7 @@ from telegram_bot.ai_help import *
 from telegram_bot.locales import TRANSLATIONS
 
 from telegram_bot.members import restore_leave_checks
+from telegram_bot.gifts import gift_callback, gift_clear, gift_input
 from telegram_bot.owner_release import (
     owner_release_clear, owner_release_command, owner_release_confirm,
     owner_release_input, owner_release_menu,
@@ -1250,6 +1251,7 @@ async def owner_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                ("💰 أسعار المستويات", "set_tier_prices"),
                ("💱 أسعار ماستر/آسيا/أثير", "master_rate_settings"),
                ("🛒 حدود السحب", "withdraw_settings"),
+               ("🎁 إرسال هدية بالنجوم", "gft:menu"),
                ("🎁 إعدادات الهدية اليومية", "daily_gift_settings"),
                ("📋 الطلبات", "approval_requests"),
                ("🎯 إدارة المسابقة", "contest_menu"),
@@ -1379,6 +1381,10 @@ def main():
     app.add_handler(CallbackQueryHandler(owner_release_clear), group=-4)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, owner_release_input), group=-4)
     app.add_handler(CallbackQueryHandler(owner_release_menu, pattern=r"^orel_menu$"))
+    # 🎁 إرسال الهدايا (مالك فقط): group=-7 حتى لا تلتقط معالجات أخرى الآيدي أو الرسالة
+    app.add_handler(CallbackQueryHandler(gift_clear), group=-7)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, gift_input), group=-7)
+    app.add_handler(CallbackQueryHandler(gift_callback, pattern=r"^gft:"))
     app.add_handler(CallbackQueryHandler(router))
     from telegram.ext import TypeHandler
     from telegram_bot.referral_guard import rg_mark_activity
