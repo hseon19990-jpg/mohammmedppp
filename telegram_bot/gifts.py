@@ -26,10 +26,16 @@ _CANCEL = [[("❌ إلغاء", "gft:cancel")]]
 
 def _confirm_text(state: dict) -> str:
     return (f"تأكيد الإرسال؟\n\n🎁 الهدية: {state['label']}\n👤 المستلم: {state['user_id']}\n"
-            f"💬 الرسالة: {state.get('text') or '—'}\n\nسيُخصم {state['price']} ⭐ من رصيد البوت.")
+            f"💬 الرسالة: {state.get('text') or '—'}\n\nسيُخصم {state['price']} ⭐ من رصيد البوت."
+            + (f"\nمع الترقية: {state['price'] + state['upgrade']} ⭐." if state.get("upgrade") else ""))
 
 
-_CONFIRM = [[("✅ إرسال", "gft:send")], [("❌ إلغاء", "gft:cancel")]]
+def _confirm_kb(state: dict):
+    rows = [[("✅ إرسال", "gft:send")]]
+    if state.get("upgrade"):
+        total = state["price"] + state["upgrade"]
+        rows.append([(f"💎 إرسال مع الترقية ({total} ⭐)", "gft:send:up")])
+    return _kb(rows + _CANCEL)
 
 
 async def gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -69,6 +75,7 @@ async def gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text("⚠️ الهدية غير متاحة.", reply_markup=_kb([[("🔙 رجوع", "gft:menu")]]))
             return
         context.user_data[_KEY] = {"step": "user", "gift_id": gift["id"], "price": gift["star_count"],
+                                   "upgrade": gift.get("upgrade_star_count"),
                                    "label": f"{gift['sticker'].get('emoji', '🎁')} ({gift['star_count']} ⭐)"}
         await query.edit_message_text("👤 أرسل الآيدي الرقمي للمستلم.", reply_markup=_kb(_CANCEL))
 
@@ -76,7 +83,7 @@ async def gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         state = context.user_data.get(_KEY)
         if state and state["step"] == "text":
             state["step"] = "confirm"
-            await query.edit_message_text(_confirm_text(state), reply_markup=_kb(_CONFIRM))
+            await query.edit_message_text(_confirm_text(state), reply_markup=_confirm_kb(state))
 
     elif action[1] == "send":
         # pop قبل الإرسال حتى لا تُرسل الهدية مرتين عند الضغط المكرر
@@ -86,6 +93,11 @@ async def gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         params = {"user_id": state["user_id"], "gift_id": state["gift_id"]}
         if state.get("text"):
             params["text"] = state["text"]
+        stars, label = state["price"], state["label"]
+        if action[2:] == ["up"] and state.get("upgrade"):
+            params["pay_for_upgrade"] = True
+            stars += state["upgrade"]
+            label = f"{label} مع الترقية"
         back = _kb([[("🎁 هدية أخرى", "gft:menu")], [("🔙 لوحة المالك", "owner_panel")]])
         await query.edit_message_text("⏳ جارٍ الإرسال...")
         try:
@@ -99,8 +111,8 @@ async def gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 reply_markup=back)
             return
         logger.info("owner gift sent: user=%s gift=%s stars=%s",
-                    state["user_id"], state["gift_id"], state["price"])
-        await query.edit_message_text(f"✅ تم إرسال {state['label']} إلى {state['user_id']}.", reply_markup=back)
+                    state["user_id"], state["gift_id"], stars)
+        await query.edit_message_text(f"✅ تم إرسال {label} إلى {state['user_id']}.", reply_markup=back)
 
     else:  # cancel
         context.user_data.pop(_KEY, None)
@@ -131,5 +143,5 @@ async def gift_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text("⚠️ الرسالة أطول من 128 حرفاً.", reply_markup=_kb(_CANCEL))
     else:
         state.update(text=value, step="confirm")
-        await message.reply_text(_confirm_text(state), reply_markup=_kb(_CONFIRM))
+        await message.reply_text(_confirm_text(state), reply_markup=_confirm_kb(state))
     raise ApplicationHandlerStop
