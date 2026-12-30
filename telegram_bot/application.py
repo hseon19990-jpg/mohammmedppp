@@ -155,6 +155,9 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if mode.startswith("master_rate_"):
         from telegram_bot.owner import handle_master_rate_input
         await handle_master_rate_input(update, context); return
+    if mode == "crypto_price_input":
+        from telegram_bot.owner import crypto_price_input
+        await crypto_price_input(update, context); return
     if mode == "hold_hours_input":
         from telegram_bot.owner import handle_hold_hours_input
         await handle_hold_hours_input(update, context); return
@@ -567,6 +570,9 @@ async def _route(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await withdraw_methods_settings(update, context)
     elif data.startswith("wd_toggle:"):
         await toggle_withdraw_method(update, context)
+    elif data.startswith("cprice:"):
+        from telegram_bot.owner import crypto_price_router
+        await crypto_price_router(update, context)
 
     # ═══ NEW: Master rate settings (owner) ═══
     elif data == "master_rate_settings":

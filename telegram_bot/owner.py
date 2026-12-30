@@ -1016,6 +1016,7 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ("💱 أسعار ماستر/آسيا/أثير", "master_rate_settings"),
         ("🛒 حدود السحب", "withdraw_settings"),
         ("🔌 تشغيل/إيقاف طرق السحب", "wd_methods"),
+        ("💎 أسعار العملات الرقمية", "cprice:list"),
         ("⏳ مدة حجز الحسابات", "hold_hours_settings"),
         ("🎁 إعدادات الهدية اليومية", "daily_gift_settings"),
         ("📋 الطلبات", "approval_requests"),
@@ -1169,6 +1170,70 @@ async def toggle_withdraw_method(update: Update, context: ContextTypes.DEFAULT_T
         return
     set_withdraw_method_disabled(kind, key, not is_withdraw_method_disabled(kind, key))
     await withdraw_methods_settings(update, context)
+
+
+# ==================== CRYPTO PRICE SETTINGS ====================
+_CRYPTO_FIELDS = {"fee": "العمولة", "min": "الحد الأدنى"}
+
+
+def _crypto_price_screen():
+    lines = ["💎 <b>أسعار العملات الرقمية</b>", "", "اختر ما تريد تعديله:", ""]
+    buttons = []
+    for key in CRYPTO_WITHDRAWALS:
+        info = get_crypto_info(key)
+        lines.append(f"{info['emoji']} <b>{info['name']}</b>: العمولة ${info['fee']:.2f} | "
+                     f"الحد الأدنى ${info['min']:.2f}")
+        buttons.append([(f"{info['emoji']} عمولة {info['name']}", f"cprice:fee:{key}"),
+                        (f"حد {info['name']}", f"cprice:min:{key}")])
+    buttons.append(("🔙 إعدادات المالك", "owner_panel"))
+    return "\n".join(lines), kb_vertical(buttons)
+
+
+async def crypto_price_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if update.effective_user.id != OWNER_ID:
+        return
+    parts = (query.data or "").split(":")
+    context.user_data.pop("mode", None)
+    if len(parts) == 3 and parts[1] in _CRYPTO_FIELDS and parts[2] in CRYPTO_WITHDRAWALS:
+        field, key = parts[1], parts[2]
+        info = get_crypto_info(key)
+        context.user_data["mode"] = "crypto_price_input"
+        context.user_data["crypto_price_target"] = (field, key)
+        await query.edit_message_text(
+            f"✏️ أرسل {_CRYPTO_FIELDS[field]} الجديد لـ <b>{info['name']}</b> بالدولار.\n"
+            f"القيمة الحالية: <code>{info[field]:.2f}</code>",
+            parse_mode=ParseMode.HTML, reply_markup=kb_single("❌ إلغاء", "cprice:list"))
+        return
+    text, markup = _crypto_price_screen()
+    await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
+async def crypto_price_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        return
+    target = context.user_data.get("crypto_price_target")
+    if not target:
+        context.user_data.pop("mode", None)
+        return
+    field, key = target
+    raw = (update.message.text or "").strip().replace("$", "").replace("٫", ".").replace(",", ".")
+    try:
+        value = float(raw)
+    except ValueError:
+        value = -1.0
+    # العمولة تقبل صفراً، أما الحد الأدنى فيجب أن يكون سنتاً على الأقل
+    lowest = 0 if field == "fee" else 0.01
+    if not lowest <= value <= 10000:
+        await update.message.reply_text(
+            f"⚠️ أرسل رقماً بين {lowest} و 10000.",
+            reply_markup=kb_single("❌ إلغاء", "cprice:list"))
+        return
+    set_crypto_price(key, field, round(value, 2))
+    context.user_data.pop("mode", None)
+    context.user_data.pop("crypto_price_target", None)
+    text, markup = _crypto_price_screen()
+    await update.message.reply_text("✅ تم الحفظ.\n\n" + text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
 # ==================== MASTER RATE SETTINGS ====================

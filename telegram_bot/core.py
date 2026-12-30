@@ -3415,8 +3415,23 @@ def set_withdraw_method_disabled(kind: str, key: str, disabled: bool) -> None:
     save_config(config)
 
 
+def get_crypto_info(key: str) -> Optional[Dict[str, Any]]:
+    """بيانات الشبكة مع العمولة والحد الأدنى اللذين ضبطهما المالك."""
+    base = CRYPTO_WITHDRAWALS.get(key)
+    if not base:
+        return None
+    saved = (load_config().get("crypto_prices") or {}).get(key) or {}
+    return {**base, **{f: float(saved[f]) for f in ("min", "fee") if f in saved}}
+
+
+def set_crypto_price(key: str, field: str, value: float) -> None:
+    config = load_config()
+    config.setdefault("crypto_prices", {}).setdefault(key, {})[field] = value
+    save_config(config)
+
+
 def get_active_crypto_withdrawals() -> Dict[str, Dict[str, Any]]:
-    return {k: v for k, v in CRYPTO_WITHDRAWALS.items()
+    return {k: get_crypto_info(k) for k in CRYPTO_WITHDRAWALS
             if not is_withdraw_method_disabled("crypto", k)}
 
 

@@ -337,15 +337,29 @@ async def run_fresh_export(bot, rids: list, api_id: str, api_hash: str, channels
         logger.exception("numbers export: فشل إرسال ملفات التصدير")
 
 
-# ==================== ملفات .session (ZIP + TXT) ====================
-def build_sessions_zip(numbers: list) -> bytes:
-    """ملف ZIP فيه ملف .session (صيغة Telethon) لكل جلسة: [{"phone", "session"}]."""
+# ==================== ملفات tdata (ZIP + TXT) ====================
+async def _session_to_tdata(session_str: str, folder: str, api_id: str, api_hash: str) -> None:
+    """يحوّل جلسة Telethon إلى مجلد tdata لتليجرام دسكتوب (نفس الجلسة، بلا تسجيل دخول جديد)."""
+    from opentele.api import UseCurrentSession
+    from opentele.tl import TelegramClient as TDClient
+    from telethon.sessions import StringSession
+
+    client = TDClient(StringSession(session_str), api_id=int(api_id), api_hash=api_hash)
+    try:
+        await asyncio.wait_for(client.connect(), timeout=20)
+        desktop = await asyncio.wait_for(client.ToTDesktop(flag=UseCurrentSession), timeout=60)
+        desktop.SaveTData(folder)
+    finally:
+        await client.disconnect()
+
+
+async def build_tdata_zip(numbers: list, api_id: str, api_hash: str):
+    """ZIP بداخله <الرقم>/tdata/ لكل جلسة. يُرجع (bytes أو None، أسباب الفشل)."""
     import tempfile
     import zipfile
-    from telethon.sessions import SQLiteSession, StringSession
 
     buf = _io.BytesIO()
-    used = set()
+    used, failed = set(), []
     with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
         for item in numbers:
             base = "".join(ch for ch in str(item["phone"]) if ch.isalnum()) or "account"
@@ -353,35 +367,49 @@ def build_sessions_zip(numbers: list) -> bytes:
             while name in used:
                 name, n = f"{base}_{n}", n + 1
             used.add(name)
-            source = StringSession(item["session"])
-            path = os.path.join(tmp, f"{name}.session")
-            target = SQLiteSession(path)
+            folder = os.path.join(tmp, name, "tdata")
             try:
-                target.set_dc(source.dc_id, source.server_address, source.port)
-                target.auth_key = source.auth_key
-                target.save()
-            finally:
-                target.close()
-            archive.write(path, f"{name}.session")
-    return buf.getvalue()
+                await _session_to_tdata(item["session"], folder, api_id, api_hash)
+            except Exception as exc:
+                logger.warning("tdata export failed (%s)", type(exc).__name__)
+                failed.append(f"{item['phone']}: {type(exc).__name__}: {str(exc)[:100]}")
+                continue
+            for path, _dirs, filenames in os.walk(folder):
+                for filename in filenames:
+                    full = os.path.join(path, filename)
+                    archive.write(full, os.path.relpath(full, tmp))
+    return (buf.getvalue() if len(failed) < len(numbers) else None), failed
 
 
 async def _send_session_files(bot, numbers: list) -> None:
-    """يرسل للمالك ملف TXT (phone:session) ثم ZIP بملفات .session."""
-    files = (("extra_sessions.txt", build_strat_export_txt),
-             ("sessions.zip", build_sessions_zip))
-    for filename, build in files:
+    """يرسل للمالك ملف TXT (phone:session) ثم ZIP بمجلدات tdata."""
+    async def send(filename: str, data: bytes) -> None:
+        buf = _io.BytesIO(data)
+        buf.name = filename
+        await bot.send_document(chat_id=OWNER_ID, document=buf, filename=filename)
+
+    async def note(text: str) -> None:
         try:
-            buf = _io.BytesIO(build(numbers))
-            buf.name = filename
-            await bot.send_document(chat_id=OWNER_ID, document=buf, filename=filename)
+            await bot.send_message(OWNER_ID, text[:4000])
         except Exception:
-            logger.exception("sessions export: failed to send %s", filename)
-            try:
-                await bot.send_message(
-                    OWNER_ID, f"⚠️ تعذر إرسال {filename}. الجلسات محفوظة في مخزون الأرقام.")
-            except Exception:
-                pass
+            logger.exception("sessions export: failed to send a note")
+
+    try:
+        await send("extra_sessions.txt", build_strat_export_txt(numbers))
+    except Exception:
+        logger.exception("sessions export: failed to send txt")
+        await note("⚠️ تعذر إرسال ملف TXT. الجلسات محفوظة في مخزون الأرقام.")
+
+    try:
+        db = _load()
+        data, failed = await build_tdata_zip(numbers, db.get("api_id"), db.get("api_hash"))
+        if data:
+            await send("tdata.zip", data)
+        if failed:
+            await note("❌ تعذر تحويل هذه الحسابات إلى tdata:\n" + "\n".join(failed[:20]))
+    except Exception as exc:
+        logger.exception("sessions export: failed to send tdata")
+        await note(f"⚠️ تعذر إرسال tdata: {type(exc).__name__}: {str(exc)[:150]}")
 
 
 # ==================== التصفح ====================

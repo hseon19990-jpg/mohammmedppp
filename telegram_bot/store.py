@@ -632,7 +632,7 @@ async def crypto_pick_network(update: Update, context: ContextTypes.DEFAULT_TYPE
     except (IndexError, ValueError):
         await query.answer("⚠️", show_alert=True)
         return
-    info = CRYPTO_WITHDRAWALS.get(key)
+    info = get_crypto_info(key)
     if not info:
         await query.answer("⚠️", show_alert=True)
         return
@@ -761,7 +761,13 @@ async def crypto_amount_input(update: Update, context: ContextTypes.DEFAULT_TYPE
     except ValueError:
         await update.message.reply_text("⚠️ أرسل رقماً صحيحاً أكبر من صفر.")
         return True
-    info = state["info"]
+    info = get_crypto_info(state.get("network", "")) or state["info"]
+    if (info["min"], info["fee"]) != (state["info"]["min"], state["info"]["fee"]):
+        state["info"] = info
+        await update.message.reply_text(
+            f"⚠️ تغيّرت الأسعار. الحد الأدنى: ${info['min']:.2f} — العمولة: ${info['fee']:.2f}\n"
+            "أرسل المبلغ مرة أخرى للموافقة، أو «إلغاء».")
+        return True
     if amount < info["min"]:
         await update.message.reply_text(f"⚠️ الحد الأدنى ${info['min']:.2f}.")
         return True
