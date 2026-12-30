@@ -5,13 +5,14 @@
   • لا يحتاج لتفعيل البوت الأول، يكفيه الانضمام للقنوات الإجبارية.
   • يُسجَّل منضماً تحت هذا المشرف.
 
-الهدايا: يحدد المالك لكل مشرف وضعاً: متوقف / تلقائي / يدوي.
-  • هدية الهدف (افتراضياً 15 منضماً = 3$): تُحتسب بنظام 24 ساعة متحرك يبدأ من لحظة انضمام
-    أول عضو (وليس من منتصف الليل)، وتُسلَّم تلقائياً أو يصل المالك إشعار ليسلّمها يدوياً.
+الهدايا: يحدد المالك لكل مشرف وضعاً: متوقف / يدوي. لا تسليم تلقائياً.
+  • هدية الهدف (افتراضياً 15 بائعاً مقبولاً = 3$): تُحتسب بنظام 24 ساعة متحرك يبدأ من لحظة قبول
+    أول عضو (وليس من منتصف الليل)، ويصل المالك إشعار ليسلّمها بيده.
   • الهدية الأسبوعية: نافذة 7×24 ساعة متحركة تبدأ من أول بيع مقبول، بهدف مبيعات يحدده المالك.
 
 فحص المشرف (للمالك) يعرض لكل فترة (اليوم / أسبوع / شهر / شهرين / 6 أشهر):
   • عدد المنضمين في الفترة، وعدد من باعوا منهم (مقبول / قيد المراجعة / مرفوض).
+
   • قائمة المنضمين مرتّبة البائعون أولاً.
 """
 
@@ -34,8 +35,8 @@ PERIODS = {
     "m6": ("آخر 6 أشهر", 180),
 }
 
-GIFT_MODES = ("off", "auto", "manual")
-GIFT_MODE_LABEL = {"off": "⏸ متوقف", "auto": "🤖 تلقائي", "manual": "✋ يدوي"}
+GIFT_MODES = ("off", "manual")
+GIFT_MODE_LABEL = {"off": "⏸ متوقف", "manual": "✋ يدوي"}
 GIFT_DEFAULTS = {"gift_target": 15, "gift_amount": 3.0, "weekly_target": 700, "weekly_amount": 0.0}
 GIFT_JOB_SECONDS = 300
 GIFT_PAGE_SIZE = 12
@@ -43,7 +44,7 @@ GIFT_PAGE_SIZE = 12
 DEFAULT_PROMO_TEXT = (
     "🔝 التطوع لأدمن الدعوات\n\n"
     "كأدمن دعوات تحصل على رابط خاص بك، وكل عضو جديد ينضم عبر رابطك يُسجَّل تحت اسمك، "
-    "وتتابع من البوت عدد المنضمين وعدد الإيميلات التي باعوها.\n\n"
+    "وتتابع من البوت عدد المنضمين والبائعين والمقبولين والمرفوضين.\n\n"
     "اختر نوع التطوع: شهري أو يومي، لتعرف المطلوب منك وما ستحصل عليه."
 )
 
@@ -231,7 +232,9 @@ def _invitee_entries(ud: dict) -> Tuple[Dict[str, dict], str]:
 
     def put(rec: dict, n: int, status: str) -> None:
         key = normalize_email(rec.get("email", "")) or f"_rec{n}"
-        entries[key] = {"status": status, "at": _record_time(rec)}
+        decided = parse_iso_datetime(rec.get("approval_time") if status == "accepted"
+                                     else rec.get("rejected_at") if status == "rejected" else None)
+        entries[key] = {"status": status, "at": _record_time(rec), "decided_at": decided or _record_time(rec)}
 
     for n, rec in enumerate(ud.get("rejected_requests") or []):
         if isinstance(rec, dict):
@@ -263,8 +266,22 @@ def _first_sale(entries: Dict[str, dict], statuses=("accepted", "pending", "reje
     return bool(sales), min(times) if times else None
 
 
+_STATUSES = ("accepted", "pending", "rejected")
+_STATUS_LABEL = {"accepted": "✅ مقبول", "pending": "⏳ قيد الانتظار", "rejected": "❌ مرفوض"}
+
+
+def _member_status(entries: Dict[str, dict]) -> Tuple[str, Optional[datetime]]:
+    """حالة العضو الواحد: مقبول إن قُبل له أي حساب، وإلا منتظر، وإلا مرفوض؛ مع وقت أول قرار بها."""
+    for status in _STATUSES:
+        times = [e["decided_at"] for e in entries.values() if e["status"] == status]
+        if times:
+            return status, min((t for t in times if t is not None), default=None)
+    return "", None
+
+
 def _sales_report(db: dict, sid: int, since: Optional[datetime] = None, until: Optional[datetime] = None) -> dict:
     """joined = من انضم داخل النافذة، sold = من كان أول بيع له داخلها (عضو واحد = بيع واحد).
+    accepted / pending / rejected = أعضاء وقع قبولهم أو انتظارهم أو رفضهم داخلها.
     بدون since/until: الكلي منذ البداية."""
     def inside(moment: Optional[datetime]) -> bool:
         if since is None and until is None:
@@ -272,20 +289,49 @@ def _sales_report(db: dict, sid: int, since: Optional[datetime] = None, until: O
         return bool(moment and (since is None or moment >= since) and (until is None or moment < until))
 
     rows = []
-    joined = sold = 0
+    counts = dict.fromkeys(("joined", "sold") + _STATUSES, 0)
     for uid, info in db["invitees"].items():
         if str(info.get("sup")) != str(sid):
             continue
-        entries, label = _invitee_entries(get_user(int(uid)))
+        try:
+            entries, label = _invitee_entries(get_user(int(uid)))
+        except Exception:
+            logger.exception("invsup: unreadable data for invitee %s", uid)
+            entries, label = {}, ""
         has_sale, first_at = _first_sale(entries)
+        status, decided_at = _member_status(entries)
         joined_in = inside(_invitee_joined_at(info))
         sold_in = has_sale and inside(first_at)
-        joined += joined_in
-        sold += sold_in
-        if joined_in or sold_in:
-            rows.append((int(uid), {"label": label, "sold": int(sold_in)}))
-    rows.sort(key=lambda r: (-r[1]["sold"], r[0]))
-    return {"joined": joined, "sold": sold, "rows": rows}
+        status_in = bool(status) and inside(decided_at)
+        counts["joined"] += joined_in
+        counts["sold"] += sold_in
+        if status_in:
+            counts[status] += 1
+        if joined_in or sold_in or status_in:
+            rows.append((int(uid), {"label": label, "sold": int(has_sale), "status": status}))
+    order = {"accepted": 0, "pending": 1, "rejected": 2, "": 3}
+    rows.sort(key=lambda r: (order[r[1]["status"]], r[0]))
+    return {**counts, "rows": rows}
+
+
+def _breakdown(rep: dict) -> str:
+    return (f"✅ مقبول {rep['accepted']} | انضم {rep['joined']} | باع {rep['sold']} | "
+            f"منتظر {rep['pending']} | مرفوض {rep['rejected']}")
+
+
+_PLAN_LABELS = {"monthly": "📅 شهري", "daily": "☀️ يومي"}
+
+
+def _plan_label(info: dict) -> str:
+    return _PLAN_LABELS.get(info.get("plan"), "غير محدد")
+
+
+def _counts_block(rep: dict) -> str:
+    return (f"✅ <b>البائعون المقبولون: {rep['accepted']}</b>\n"
+            f"👥 انضموا: <b>{rep['joined']}</b>\n"
+            f"💰 باعوا: <b>{rep['sold']}</b>\n"
+            f"⏳ المنتظر: <b>{rep['pending']}</b>\n"
+            f"❌ المرفوض: <b>{rep['rejected']}</b>")
 
 
 def _period_report(db: dict, sid: int, key: str) -> dict:
@@ -294,7 +340,7 @@ def _period_report(db: dict, sid: int, key: str) -> dict:
     return {"start": _fmt_iraq(since), **_sales_report(db, sid, since)}
 
 
-# ==================== الهدايا التلقائية / اليدوية ====================
+# ==================== الهدايا (يسلّمها المالك) ====================
 def get_plan_settings() -> dict:
     raw = load_config().get("invite_sup")
     raw = raw if isinstance(raw, dict) else {}
@@ -334,15 +380,21 @@ def get_gift_settings() -> dict:
 def _gift_mode(info: dict) -> str:
     g = info.get("gift")
     mode = g.get("mode") if isinstance(g, dict) else "off"
+    if mode == "auto":   # إعداد قديم: صار التسليم بيد المالك
+        return "manual"
     return mode if mode in GIFT_MODES else "off"
 
 
-def _credit_gift(uid: int, amount: float, note: str) -> None:
-    user = get_user(uid)
-    user["balance"] = signed_money(float(user.get("balance", 0.0)) + amount)
-    user["total_credited_balance"] = clamp_money(float(user.get("total_credited_balance", 0.0)) + amount)
-    add_transaction(user, "credit", amount, note)
-    save_user(uid, user)
+def _accepted_times(users: dict, invs: list, since: datetime) -> list:
+    """وقت قبول كل بائع مقبول من منضمي المشرف منذ since (العضو مرة واحدة)."""
+    times = []
+    for uid, _inv in invs:
+        ud = users.get(uid)
+        if isinstance(ud, dict):
+            status, at = _member_status(_invitee_entries(ud)[0])
+            if status == "accepted" and at and at >= since:
+                times.append(at)
+    return sorted(times)
 
 
 def _advance_window(g: dict, pfx: str, hours: int, since: datetime, now: datetime,
@@ -374,7 +426,7 @@ def _advance_window(g: dict, pfx: str, hours: int, since: datetime, now: datetim
 
 
 async def invsup_gift_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """يفحص المشرفين الذين لهم هدايا (تلقائي/يدوي) ويسلّم أو ينبّه المالك عند اكتمال الهدف."""
+    """يفحص المشرفين الذين لهم هدايا وينبّه المالك عند اكتمال الهدف."""
     if not get_invsup_config()["enabled"]:
         return
     gs = get_gift_settings()
@@ -395,12 +447,12 @@ async def invsup_gift_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     for sid, info in active.items():
         g = info["gift"]
         before = dict(g)
-        mode = g["mode"]
+        mode = _gift_mode(info)
         since = parse_iso_datetime(g.get("since")) or now
         invs = by_sup.get(sid, [])
         if daily_on:
-            joins = sorted(m for m in (_invitee_joined_at(inv) for _, inv in invs) if m and m >= since)
-            for start, _end, count in _advance_window(g, "d", 24, since, now, joins, gs["gift_target"]):
+            accepted = _accepted_times(users, invs, since)
+            for start, _end, count in _advance_window(g, "d", 24, since, now, accepted, gs["gift_target"]):
                 events.append((sid, "daily", gs["gift_amount"], mode, count, start))
         if weekly_on:
             sales = []
@@ -421,31 +473,37 @@ async def invsup_gift_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     log = db.setdefault("gift_log", [])
     for sid, kind, amount, mode, count, start in events:
         log.append({"sup": int(sid), "kind": kind, "amount": amount, "mode": mode, "count": count,
-                    "window_start": start.isoformat(), "at": now.isoformat(), "delivered": mode == "auto"})
+                    "window_start": start.isoformat(), "at": now.isoformat(), "delivered": False})
     db["gift_log"] = log[-500:]
     _invsup_save(db)   # نحفظ الحالة قبل الصرف حتى لا يتكرر أبداً
     for sid, kind, amount, mode, count, start in events:
         name = "هدية الهدف اليومي (24 ساعة)" if kind == "daily" else "الهدية الأسبوعية (7 أيام)"
-        what = f"انضم {count}" if kind == "daily" else f"باع {count} من المنضمين"
-        if mode == "auto":
-            _credit_gift(int(sid), amount, f"{name}")
-            await _safe_send(context, int(sid),
-                             f"🎉 <b>أكملت الهدف!</b>\n\n{name}\n📊 {what}\n"
-                             f"💰 أُضيف إلى رصيدك: <b>${amount:.2f}</b>")
-            await _safe_send(context, OWNER_ID,
-                             f"🎁 <b>هدية مشرف سُلّمت تلقائياً</b>\n\n👤 <code>{sid}</code>\n{name}\n"
-                             f"📊 {what} (النافذة بدأت {_fmt_iraq(start)})\n💰 ${amount:.2f}")
-        else:
-            await _safe_send(context, OWNER_ID,
-                             f"🔔 <b>مشرف أكمل الهدف — سلّم الهدية يدوياً</b>\n\n👤 <code>{sid}</code>\n{name}\n"
-                             f"📊 {what} (النافذة بدأت {_fmt_iraq(start)})\n💰 المبلغ: <b>${amount:.2f}</b>")
-            await _safe_send(context, int(sid),
-                             f"🎉 <b>أكملت الهدف!</b>\n\n{name}\n📊 {what}\n"
-                             "⏳ سيسلّمك المالك هديتك قريباً.")
+        what = f"البائعون المقبولون: {count}"
+        await _safe_send(context, OWNER_ID,
+                         f"🔔 <b>مشرف أكمل الهدف — سلّم الهدية يدوياً</b>\n\n👤 <code>{sid}</code>\n{name}\n"
+                         f"📊 {what} (النافذة بدأت {_fmt_iraq(start)})\n💰 المبلغ: <b>${amount:.2f}</b>")
+        await _safe_send(context, int(sid),
+                         f"🎉 <b>أكملت الهدف!</b>\n\n{name}\n📊 {what}\n"
+                         "⏳ سيسلّمك المالك هديتك قريباً.")
 
 
 # ==================== لوحة المشرف ====================
 async def invsup_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """إن تعذر عرض اللوحة يصل المشرف ردّ، ويصل المالك سبب الخطأ."""
+    try:
+        await _show_invsup_panel(update, context)
+    except Exception as exc:
+        if "not modified" in str(exc).lower():   # ضغط «تحديث» ولم يتغير شيء
+            return
+        logger.exception("invsup panel failed")
+        uid = update.callback_query.from_user.id
+        await _safe_send(context, uid, "⚠️ تعذر فتح رابط المشرفين الآن. وصل الخطأ إلى المالك.")
+        await _safe_send(context, OWNER_ID, (
+            f"⚠️ <b>خطأ في رابط المشرفين</b>\n👤 <code>{uid}</code>\n"
+            f"<code>{html.escape(f'{type(exc).__name__}: {exc}'[:500])}</code>"))
+
+
+async def _show_invsup_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     uid = query.from_user.id
     db = _invsup_load()
@@ -463,9 +521,20 @@ async def invsup_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "شارك هذا الرابط مع الأشخاص الجدد:\n"
         f"<code>{link}</code>\n\n"
         "ℹ️ من يدخل عبر رابطك لا يحتاج لتفعيل البوت الأول، يكفيه الانضمام للقنوات الإجبارية.\n\n"
-        f"📅 <b>اليوم (آخر 24 ساعة)</b>: انضم <b>{today['joined']}</b> | باع <b>{today['sold']}</b>\n"
-        f"🗓 <b>الكلي</b>: انضم <b>{total['joined']}</b> | باع <b>{total['sold']}</b>"
+        f"📋 نوع اشتراكك: <b>{_plan_label(info)}</b>\n\n"
+        f"📅 <b>اليوم (آخر 24 ساعة)</b>\n{_counts_block(today)}\n\n"
+        f"🗓 <b>الكلي</b>\n{_counts_block(total)}"
     )
+    month = info.get("month") if info.get("plan") == "monthly" else None
+    if info.get("plan") == "monthly":
+        start = parse_iso_datetime((month or {}).get("start"))
+        if start:
+            end = start + timedelta(hours=get_plan_settings()["month_hours"])
+            rep = await asyncio.to_thread(_sales_report, db, uid, start, end)
+            text += (f"\n\n📆 <b>شهرك رقم {int(month.get('idx', 1))}</b> (ينتهي {_fmt_iraq(end)})\n"
+                     f"{_counts_block(rep)}")
+        else:
+            text += "\n\n📆 يبدأ شهرك من أول عضو ينضم عبر رابطك."
     text += _gift_progress_text(str(uid), info, db)
     if not cfg["enabled"]:
         text += "\n\n⏸ النظام متوقف مؤقتاً من المالك."
@@ -485,11 +554,11 @@ def _gift_progress_text(sid: str, info: dict, db: dict) -> str:
     if gs["gift_amount"] <= 0:
         return ""
     if not start or now >= start + timedelta(hours=24):
-        return (f"\n\n🎁 <b>هدية الهدف</b>: ادعُ <b>{gs['gift_target']}</b> أعضاء خلال 24 ساعة "
-                f"لتحصل على <b>${gs['gift_amount']:.2f}</b>.\n⏱ تبدأ المدة من انضمام أول عضو عبر رابطك.")
-    count = sum(1 for inv in db["invitees"].values()
-                if str(inv.get("sup")) == sid
-                and (m := _invitee_joined_at(inv)) and start <= m < start + timedelta(hours=24))
+        return (f"\n\n🎁 <b>هدية الهدف</b>: اجلب <b>{gs['gift_target']}</b> بائعين مقبولين خلال 24 ساعة "
+                f"لتحصل على <b>${gs['gift_amount']:.2f}</b>.\n⏱ تبدأ المدة من قبول أول بائع من منضميك.")
+    invs = [(u, inv) for u, inv in db["invitees"].items() if str(inv.get("sup")) == sid]
+    accepted = _accepted_times(load_json_readonly(USERS_DB), invs, start)
+    count = sum(1 for m in accepted if m < start + timedelta(hours=24))
     left = start + timedelta(hours=24) - now
     hours, rem = divmod(int(left.total_seconds()), 3600)
     mark = "✅" if g.get("d_paid") or count >= gs["gift_target"] else "⏳"
@@ -522,13 +591,13 @@ async def invsup_plan_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE
     ps = get_plan_settings()
     lines = []
     for month, level in MONTH_ROWS:
-        lines.append(f"🗓 <b>{month}</b>: ما لا يقل عن <b>{_month_required(level, ps)}</b> عضو ← "
+        lines.append(f"🗓 <b>{month}</b>: ما لا يقل عن <b>{_month_required(level, ps)}</b> بائع مقبول ← "
                      f"<b>${_num(ps[f'm{level}_usd'])}</b> أو ما يقارب <b>{ps[f'm{level}_iqd']:,}</b> دينار عراقي")
     text = ("📅 <b>التطوع الشهري</b>\n\n"
-            "يجب عليك جلب أعضاء إلى البوت خلال الشهر لا يقل عددهم عن العدد المطلوب، "
+            "يجب أن يصل عدد البائعين المقبولين من أعضائك خلال الشهر إلى العدد المطلوب، "
             "لتحصل على المبلغ التالي:\n\n" + "\n\n".join(lines)
-            + f"\n\n⚠️ إذا جلبت أقل من العدد المطلوب خلال الشهر، تحصل على "
-              f"<b>${ps['per_member_usd']:.2f}</b> عن كل عضو جلبته."
+            + f"\n\n⚠️ إذا كان العدد أقل من المطلوب خلال الشهر، تحصل على "
+              f"<b>${ps['per_member_usd']:.2f}</b> عن كل بائع مقبول."
             "\n\n📌 <i>سعر الدينار العراقي تقريبي ويتغير مع تغير سعر الصرف.</i>")
     await update.callback_query.edit_message_text(
         text, parse_mode=ParseMode.HTML,
@@ -544,7 +613,7 @@ async def invsup_plan_daily(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cfg = get_level_settings(level)
         money = f"${cfg['salary']:.2f}" if cfg["salary"] > 0 else "يُحدد لاحقاً"
         blocks.append(f"<b>{meta['emblem']} {meta['name']}</b>\n"
-                      f"👥 عدد الأعضاء: <b>{cfg['members']}</b> يومياً\n"
+                      f"✅ البائعون المقبولون: <b>{cfg['members']}</b> يومياً\n"
                       f"💰 المبلغ المحصل عليه: <b>{money}</b>\n"
                       f"🎁 الهدية الأسبوعية: <b>${_num(ps[f'w{level}_usd'])}</b>")
     text = ("☀️ <b>التطوع اليومي</b>\n\n"
@@ -596,17 +665,17 @@ async def invsup_monthly_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         level = min(max(idx, 1), 3)
         need = _month_required(level, ps)
         usd_full, iqd_full = ps[f"m{level}_usd"], ps[f"m{level}_iqd"]
-        if st["joined"] >= need:
+        if st["accepted"] >= need:
             usd, state = usd_full, "✅ أكمل العدد المطلوب (المبلغ الكامل)"
         else:
-            usd, state = round(st["joined"] * ps["per_member_usd"], 2), "⚠️ أقل من المطلوب (مبلغ كل عضو)"
+            usd, state = round(st["accepted"] * ps["per_member_usd"], 2), "⚠️ أقل من المطلوب (مبلغ كل بائع مقبول)"
         iqd = int(round(usd * iqd_full / usd_full)) if usd_full else 0
         await _safe_send(context, OWNER_ID, (
             f"📅 <b>متطوع شهري أنهى شهره</b>\n\n"
             f"👤 المشرف: <code>{sid}</code>\n"
             f"🗓 الشهر رقم <b>{idx}</b> ({_fmt_iraq(start)} ← {_fmt_iraq(end)})\n\n"
-            f"👥 الأعضاء الذين جلبهم: <b>{st['joined']}</b> من <b>{need}</b> مطلوب\n"
-            f"💰 المباع خلال الشهر: <b>{st['sold']}</b>\n\n"
+            f"✅ <b>البائعون المقبولون: {st['accepted']}</b> من <b>{need}</b> مطلوب\n"
+            f"📊 خلال الشهر: {_breakdown(st)}\n\n"
             f"{state}\n"
             f"💰 الأرباح المقدرة: <b>${_num(usd)}</b> ≈ <b>{iqd:,}</b> دينار عراقي\n"
             f"ℹ️ سلّم المبلغ يدوياً. الدينار تقريبي بحسب سعر الصرف."))
@@ -703,7 +772,7 @@ async def invsup_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for sid in sorted(db["supervisors"], key=int):
         rep = _period_report(db, int(sid), "d1")
         total = _sales_report(db, int(sid))
-        lines.append(f"• <code>{sid}</code> — انضم {rep['joined']} | باع اليوم {rep['sold']} | الكلي {total['sold']}")
+        lines.append(f"• <code>{sid}</code> ({_plan_label(db['supervisors'][sid])})\n   اليوم: {_breakdown(rep)}\n   الكلي: {_breakdown(total)}")
     text = (
         "🎟 <b>مشرفو الدعوة</b>\n\n"
         f"الحالة: <b>{'مفعّل' if cfg['enabled'] else 'متوقف'}</b>\n"
@@ -857,9 +926,9 @@ async def invsup_toggle(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ==================== هدايا المشرفين (المالك) ====================
 GIFT_SETTING_LABELS = {
-    "gift_target": ("🎯 هدف المنضمين (24 ساعة)", int, "عدد المنضمين المطلوب خلال 24 ساعة"),
+    "gift_target": ("🎯 هدف 24 ساعة (بائعين مقبولين)", int, "عدد البائعين المقبولين المطلوب خلال 24 ساعة"),
     "gift_amount": ("💰 هدية الهدف ($)", float, "مبلغ هدية الهدف بالدولار"),
-    "weekly_target": ("📆 هدف الأسبوع (بائعين)", int, "عدد المنضمين الذين يبيعون لأول مرة خلال 7 أيام"),
+    "weekly_target": ("📆 هدف الأسبوع (بائعين)", int, "عدد البائعين المقبولين خلال 7 أيام"),
     "weekly_amount": ("🎁 هدية الأسبوع ($)", float, "مبلغ الهدية الأسبوعية بالدولار (0 = متوقفة)"),
 }
 
@@ -879,14 +948,13 @@ async def invsup_gifts_screen(update: Update, context: ContextTypes.DEFAULT_TYPE
     page = min(max(0, page), pages - 1)
     text = (
         "🎁 <b>هدايا المشرفين</b>\n\n"
-        f"🎯 هدية الهدف: <b>{gs['gift_target']}</b> منضم خلال 24 ساعة ← <b>${gs['gift_amount']:.2f}</b>\n"
+        f"🎯 هدية الهدف: <b>{gs['gift_target']}</b> بائع مقبول خلال 24 ساعة ← <b>${gs['gift_amount']:.2f}</b>\n"
         f"📆 الهدية الأسبوعية: <b>{gs['weekly_target']}</b> بائع جديد خلال 7 أيام ← "
         f"<b>${gs['weekly_amount']:.2f}</b>{' (متوقفة)' if gs['weekly_amount'] <= 0 else ''}\n\n"
-        "⏱ العدّ بنظام 24 ساعة متحرك: تبدأ المدة من لحظة انضمام أول عضو (والأسبوعية من أول بيع مقبول) "
-        "وتنتهي بعد 24 ساعة (أو 7×24)، ثم تبدأ مدة جديدة عند أول انضمام بعدها.\n\n"
-        "🤖 <b>تلقائي</b>: تُضاف الهدية لرصيد المشرف فور الاكتمال مع إشعار لك.\n"
+        "⏱ العدّ بنظام 24 ساعة متحرك: تبدأ المدة من قبول أول بائع "
+        "وتنتهي بعد 24 ساعة (أو 7×24)، ثم تبدأ مدة جديدة عند أول قبول بعدها.\n\n"
         "✋ <b>يدوي</b>: يصلك إشعار عند اكتمال المشرف للهدف وتسلّمه بيدك.\n"
-        "اضغط على المشرف لتبديل وضعه: متوقف ← تلقائي ← يدوي.")
+        "اضغط على المشرف لتبديل وضعه: متوقف ← يدوي.")
     buttons = [(f"{label}: {_fmt_setting(key, gs[key])}", f"invsup_gs:{key}")
                for key, (label, _t, _h) in GIFT_SETTING_LABELS.items()]
     for sid in sids[page * GIFT_PAGE_SIZE:(page + 1) * GIFT_PAGE_SIZE]:
@@ -953,7 +1021,7 @@ async def invsup_gift_log(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ==================== فحص المشرفين (المالك) ====================
 def _clip(text: str) -> str:
-    return text if len(text) <= 3900 else text[:3850] + "\n…"
+    return text if len(text) <= 3900 else text[:3850].rsplit("\n", 1)[0] + "\n…"
 
 
 async def invsup_inspect_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1006,9 +1074,13 @@ async def invsup_inspect_person(update: Update, context: ContextTypes.DEFAULT_TY
     text = (
         f"👤 <b>المشرف <code>{sid}</code></b>\n"
         f"🗓 عُيّن: {html.escape(str(info.get('added_at', ''))[:10])}\n"
+        f"📋 الاشتراك: <b>{_plan_label(info)}</b>\n"
         f"📅 الفترة: <b>{PERIODS[key][0]}</b> (من {rep['start']})\n\n"
         f"👥 المنضمون: <b>{rep['joined']}</b>\n"
-        f"💰 المباع: <b>{rep['sold']}</b>\n\n"
+        f"💰 الذين باعوا: <b>{rep['sold']}</b>\n"
+        f"✅ المقبول: <b>{rep['accepted']}</b>\n"
+        f"⏳ المنتظر: <b>{rep['pending']}</b>\n"
+        f"❌ المرفوض: <b>{rep['rejected']}</b>\n\n"
         "ℹ️ الفترات آخر N×24 ساعة من لحظة الفحص. كل عضو يُحسب بيعاً مرة واحدة، بتاريخ أول بيع له."
     )
     await query.edit_message_text(
@@ -1035,9 +1107,9 @@ async def invsup_inspect_filter(update: Update, context: ContextTypes.DEFAULT_TY
     lines = []
     for n, (uid, c) in enumerate(chunk, page * FILTER_PAGE_SIZE + 1):
         who = f"<code>{uid}</code>" + (f" {html.escape(c['label'])}" if c["label"] else "")
-        lines.append(f"{n}. {who} — " + ("✅ باع" if c["sold"] else "لم يبع"))
+        lines.append(f"{n}. {who} — " + _STATUS_LABEL.get(c["status"], "لم يبع"))
     text = (f"👥 <b>منضمو <code>{sid}</code></b> — {PERIODS[key][0]}\n"
-            f"المنضمون {rep['joined']} | المباع {rep['sold']} — البائعون أولاً\n\n"
+            f"{_breakdown(rep)}\nالمقبولون أولاً\n\n"
             + ("\n".join(lines) if lines else "<i>لا يوجد منضمون في هذه الفترة</i>")
             + (f"\n\nصفحة {page + 1}/{pages}" if pages > 1 else ""))
     nav = []
@@ -1067,12 +1139,12 @@ async def invsup_inspect_general(update: Update, context: ContextTypes.DEFAULT_T
     def build():
         return {sid: _period_report(db, int(sid), key) for sid in db["supervisors"]}
     reports = await asyncio.to_thread(build)
-    ranked = sorted(reports, key=lambda s: (-reports[s]["sold"], -reports[s]["joined"], int(s)))
-    lines = [f"{n}. <code>{sid}</code> — انضم {reports[sid]['joined']} | باعوا {reports[sid]['sold']}"
+    ranked = sorted(reports, key=lambda s: (-reports[s]["accepted"], -reports[s]["sold"], int(s)))
+    lines = [f"{n}. <code>{sid}</code> — {_breakdown(reports[sid])}"
              for n, sid in enumerate(ranked, 1)]
     text = (f"📊 <b>فحص عام</b> — {PERIODS[key][0]}\n\n" + ("\n".join(lines) if lines else "<i>لا يوجد مشرفون</i>")
-            + f"\n\n📈 الإجمالي: انضم {sum(r['joined'] for r in reports.values())} | "
-              f"باعوا {sum(r['sold'] for r in reports.values())}")
+            + "\n\n📈 الإجمالي: " + _breakdown(
+                {k: sum(r[k] for r in reports.values()) for k in ("joined", "sold") + _STATUSES}))
     await query.edit_message_text(
         _clip(text), parse_mode=ParseMode.HTML,
         reply_markup=kb_vertical([("📆 فترة أخرى", "invsup_insp1"), ("🔙 الفحص", "invsup_insp")]))

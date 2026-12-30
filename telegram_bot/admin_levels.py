@@ -58,7 +58,7 @@ def _week_earnings(admin_id: int):
 
 
 async def admin_salary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """يصرف راتب المستوى مرة واحدة لكل يوم اكتمل فيه العدد المطلوب."""
+    """ينبّه المالك مرة واحدة لكل يوم اكتمل فيه العدد. لا يُضاف أي رصيد: المالك يسلّم بيده."""
     today = _iraq_date(datetime.now(timezone.utc))
     db = load_json(SALARY_DB)
     if not db.get("since"):
@@ -81,20 +81,14 @@ async def admin_salary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
                     or joined < max(1, cfg["members"])):
                 continue
             amount = cfg["salary"]
-            # نسجل الصرف قبل إضافة الرصيد (ودون أي await بينهما) حتى لا يتكرر أبداً
+            # نسجل اليوم حتى لا يتكرر التنبيه
             paid.setdefault(key, {})[day] = amount
             save_json(SALARY_DB, db)
-            user = get_user(admin_id)
-            user["balance"] = signed_money(float(user.get("balance", 0.0)) + amount)
-            user["total_credited_balance"] = clamp_money(
-                float(user.get("total_credited_balance", 0.0)) + amount)
-            add_transaction(user, "credit", amount, f"راتب {LEVELS[level]['name']} ({day})")
-            save_user(admin_id, user)
             messages.append((admin_id, (
-                f"🎉 <b>وصلك راتب مستواك</b>\n\n{_title(level)}\n📅 {day}: انضم عن طريقك "
-                f"<code>{joined}</code>\n💰 أُضيف إلى رصيدك: <b>${amount:.2f}</b>")))
+                f"🎉 <b>أكملت عدد مستواك</b>\n\n{_title(level)}\n📅 {day}: انضم عن طريقك "
+                f"<code>{joined}</code>\n💰 راتبك <b>${amount:.2f}</b> — يسلّمه لك المالك.")))
             messages.append((OWNER_ID, (
-                f"💼 <b>راتب أدمن صُرف</b>\n\n👤 <code>{admin_id}</code> {LEVELS[level]['emblem']}\n"
+                f"💼 <b>راتب أدمن مستحق — سلّمه بيدك</b>\n\n👤 <code>{admin_id}</code> {LEVELS[level]['emblem']}\n"
                 f"📅 {day} — 👥 {joined}\n💰 ${amount:.2f}")))
     for chat_id, text in messages:
         try:
@@ -174,7 +168,7 @@ async def my_level(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (f"🏅 <b>مستواك الآن</b>\n\n{_level_block(level)}\n\n"
             f"📊 انضم عن طريقك اليوم: <code>{joined}</code> من <code>{need}</code> "
             f"{'✅' if joined >= need else '⏳'}\n"
-            f"📆 هذا الأسبوع (من الجمعة): <code>${earned:.2f}</code> عن <code>{days}</code> أيام\n"
+            f"📆 مستحقك هذا الأسبوع (من الجمعة): <code>${earned:.2f}</code> عن <code>{days}</code> أيام\n"
             "🕛 العدّاد يتجدد منتصف الليل بتوقيت العراق")
     others = "\n\n".join(_level_block(n) for n in LEVELS if n != level)
     await _show(update, f"{text}\n\n───── بقية المستويات ─────\n\n{others}",
