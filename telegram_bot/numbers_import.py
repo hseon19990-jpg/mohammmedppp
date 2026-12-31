@@ -1685,6 +1685,12 @@ async def _bulk_kick_and_reset_all(bot, rids: list, api_id: str, api_hash: str):
         pass
 
 
+_DEAD_SESSION_ERRORS = {
+    "AuthKeyDuplicatedError", "AuthKeyUnregisteredError", "SessionRevokedError",
+    "UserDeactivatedError", "UserDeactivatedBanError", "FrozenMethodInvalidError",
+}
+
+
 async def numbers_twofa_reset_job(context: ContextTypes.DEFAULT_TYPE):
     """مهمة دورية: تُكمل إعادة تعيين 2FA للأرقام التي انتهت مهلتها، وتُبلغ
     المالك فور الاكتمال."""
@@ -1754,7 +1760,20 @@ async def numbers_twofa_reset_job(context: ContextTypes.DEFAULT_TYPE):
                     pass
             await client.disconnect()
         except Exception as exc:
-            logger.warning("numbers_twofa_reset_job: فشل إكمال reset للرقم %s (%s)", phone, type(exc).__name__)
+            error_name = type(exc).__name__
+            logger.warning("numbers_twofa_reset_job: فشل إكمال reset للرقم %s (%s)", phone, error_name)
+            if error_name in _DEAD_SESSION_ERRORS:
+                # خطأ دائم: نوقف إعادة المحاولة ونحتفظ بالسجل، ونُبلغ المالك مرة واحدة
+                rec.pop("twofa_reset_date", None)
+                rec["twofa_reset_error"] = error_name
+                _save_record(rid, rec)
+                if context.bot:
+                    try:
+                        await context.bot.send_message(
+                            OWNER_ID,
+                            f"⚠️ توقفت محاولات إعادة تعيين 2FA\n📱 {phone}\nالسبب: {error_name}")
+                    except Exception:
+                        pass
             try:
                 await client.disconnect()
             except Exception:

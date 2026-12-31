@@ -47,6 +47,9 @@ async def owner_release_clear(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def owner_release_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # رسائل القنوات لا تحمل مستخدماً
+    if not update.effective_user or not update.message:
+        return
     if update.effective_user.id != OWNER_ID or not context.user_data.pop("owner_release_wait", None):
         return
     email = normalize_email(update.message.text.strip())

@@ -2258,7 +2258,9 @@ def tg_html_escape(value: Any) -> str:
 async def _safe_edit(query, text: str, **kwargs):
     try:
         await query.edit_message_text(text, **kwargs)
-    except Exception:
+    except Exception as exc:
+        if "message is not modified" in str(exc).lower():
+            return  # نفس المحتوى (ضغطة مكررة) — لا داعي لرسالة جديدة
         logger.exception("edit_message_text failed, falling back to send_message")
         try:
             await query.message.reply_text(text, **kwargs)
