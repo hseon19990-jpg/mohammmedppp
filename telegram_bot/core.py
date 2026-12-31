@@ -721,6 +721,7 @@ async def _verify_gmail_account_exists_once(email: str, context=None) -> Tuple[s
     # قد يرد "undeliverable" لإيميل موجود فعلاً. لذلك لا نعتبر رده "غير موجود"
     # حكماً نهائياً: نعيد المحاولة، ثم نطلب تأكيداً من المصدر الثاني (Google).
     api_said_missing = False
+    api_said_exists = False
     for attempt in range(2):
         try:
             result_api = await check_email_via_rotation_api(email, context=context)
@@ -728,7 +729,7 @@ async def _verify_gmail_account_exists_once(email: str, context=None) -> Tuple[s
             logger.exception("Rotation API check failed")
             result_api = None
         if result_api is True:
-            return "exists", True
+            api_said_exists = True
         if result_api is False:
             api_said_missing = True
             if attempt == 0:
@@ -739,7 +740,7 @@ async def _verify_gmail_account_exists_once(email: str, context=None) -> Tuple[s
     if env_key:
         result_env = await asyncio.to_thread(_call_abstractapi_key, env_key, email)
         if result_env is True:
-            return "exists", True
+            api_said_exists = True
         if result_env is False:
             api_said_missing = True
     last_result: Optional[bool] = None
@@ -758,11 +759,12 @@ async def _verify_gmail_account_exists_once(email: str, context=None) -> Tuple[s
             break
         if attempt < 2:
             await asyncio.sleep(2 + attempt)
+    # جوجل لم يعطِ جواباً (429 أو خطأ): نعتمد رد AbstractAPI إن كان واضحاً
+    if api_said_exists:
+        return "exists", True
     if api_said_missing:
-        logger.warning(
-            "AbstractAPI said missing for %s but could not be confirmed; "
-            "returning unknown (no failure strike)", email,
-        )
+        logger.info("Existence: %s missing per AbstractAPI (no Google answer)", email)
+        return "available", False
     logger.warning(
         "Email existence verification unknown for %s after all attempts (last=%s)",
         email, last_result,
@@ -779,17 +781,12 @@ _EXISTENCE_FIRST_NEGATIVE: Dict[str, float] = {}
 
 
 async def verify_gmail_account_exists_strict(email: str, context=None) -> Tuple[str, Optional[bool]]:
-    """يمنع الرفض الخاطئ للإيميلات الجديدة.
-
-    الحكم «غير موجود» (available) يعاقب العضو بإنذار، وقد يكون خاطئاً لإيميل أُنشئ قبل لحظات
-    (جوجل/AbstractAPI يتأخران في رؤيته). لذلك لا نصدره إلا بعد:
-      1) فحص النسخة بلا نقاط (جوجل يعتبرها نفس الحساب) عند مصدر جوجل،
-      2) إعادة فحص كاملة بعد مهلة قصيرة من مصدرين: جوجل ثم API.
-    أي مصدر يقول «موجود» في أي خطوة يحسم الحكم بأنه موجود. وإن تعذّر مصدر الإعادة نرجع unknown (بلا إنذار).
+    """قاعدة الحكم:
+    - جوجل يُسأل دائماً، وجوابه (موجود/غير موجود) هو الحاسم.
+    - جوجل بلا جواب (429 أو خطأ): يُعتمد رد AbstractAPI.
+    - الاثنان بلا جواب واضح: unknown (يمر الإيميل بلا إنذار).
     """
     status, exists = await _verify_gmail_account_exists_once(email, context=context)
-    if status == "exists":
-        _EXISTENCE_FIRST_NEGATIVE.pop(normalize_email(email), None)
     if status != "available":
         return status, exists
 
@@ -802,49 +799,7 @@ async def verify_gmail_account_exists_strict(email: str, context=None) -> Tuple[
                 return "exists", True
         except Exception:
             logger.exception("dotless variant check failed")
-
-    await asyncio.sleep(EXISTENCE_RECHECK_DELAY_SECONDS)
-    try:
-        google_again = await check_email_availability(email, use_cache=False)
-    except Exception:
-        logger.exception("existence recheck (google) failed")
-        google_again = None
-    if google_again is False:
-        logger.info("Existence: %s found by delayed Google recheck (new account lag)", email)
-        _EXISTENCE_FIRST_NEGATIVE.pop(normalize_email(email), None)
-        return "exists", True
-    try:
-        api_again = await check_email_via_rotation_api(email, context=context)
-    except Exception:
-        logger.exception("existence recheck (api) failed")
-        api_again = None
-    if api_again is True:
-        logger.info("Existence: %s found by delayed API recheck (new account lag)", email)
-        _EXISTENCE_FIRST_NEGATIVE.pop(normalize_email(email), None)
-        return "exists", True
-    key = normalize_email(email)
-    if google_again is None or api_again is None:
-        # لا نحكم «غير موجود» (ولا نحتسب إنذاراً) إلا إذا أكّد المصدران معاً عدم وجوده
-        logger.warning("Existence recheck inconclusive for %s (google=%s api=%s); unknown, no strike",
-                       email, google_again, api_again)
-        return "unknown", None
-    now = time.time()
-    first = _EXISTENCE_FIRST_NEGATIVE.get(key)
-    if first is None or now - first > _EXISTENCE_NEGATIVE_WINDOW_SECONDS:
-        _EXISTENCE_FIRST_NEGATIVE[key] = now
-        if len(_EXISTENCE_FIRST_NEGATIVE) > 5000:
-            for old_key in [k for k, v in _EXISTENCE_FIRST_NEGATIVE.items()
-                            if now - v > _EXISTENCE_NEGATIVE_WINDOW_SECONDS]:
-                _EXISTENCE_FIRST_NEGATIVE.pop(old_key, None)
-        logger.info("Existence: first negative for %s (google=%s api=%s); grace, no strike",
-                    email, google_again, api_again)
-        return "unknown", None
-    if now - first < EXISTENCE_NEGATIVE_GRACE_SECONDS:
-        logger.info("Existence: negative for %s inside grace window; no strike", email)
-        return "unknown", None
-    logger.info("Existence: %s confirmed missing (google=%s api=%s, first negative %.0fs ago)",
-                email, google_again, api_again, now - first)
-    return "available", False
+    return status, exists
 
 
 # ==================== WITHDRAW LIMITS ====================
