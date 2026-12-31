@@ -153,6 +153,10 @@ async def star_precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await market_precheckout(update, context)
         return
     query = update.pre_checkout_query
+    if str(query.invoice_payload).startswith("stsell:"):
+        from telegram_bot.members import stars_sell_precheckout
+        await stars_sell_precheckout(update, context)
+        return
     if not str(query.invoice_payload).startswith(_PREFIX):
         await tasks.topup_precheckout(update, context)      # فاتورة شحن عادية
         return
@@ -229,6 +233,10 @@ async def star_successful_payment(update: Update, context: ContextTypes.DEFAULT_
         await market_star_paid(update, context)
         return
     payment = update.message.successful_payment
+    if str(payment.invoice_payload).startswith("stsell:"):
+        from telegram_bot.members import stars_sell_paid
+        await stars_sell_paid(update, context)
+        return
     if not str(payment.invoice_payload).startswith(_PREFIX):
         await tasks.topup_successful_payment(update, context)
         return

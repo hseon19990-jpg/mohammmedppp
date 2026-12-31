@@ -427,7 +427,7 @@ async def buy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ==================== ROUTER ====================
 _NAV_BUTTONS = frozenset({
-    "main_menu", "ask_ai", "sell_email_menu", "sell_new_email", "gifts_menu", "tasks_menu",
+    "main_menu", "ask_ai", "sell_email_menu", "sell_new_email", "stars_trade_menu", "stars_prices", "gifts_menu", "tasks_menu",
     "tasks_topup", "my_accounts", "top_sellers", "tutorials", "withdraw_store",
     "tg_lion_type_menu", "smm_all_menu", "referral_menu", "language_menu", "volunteer_menu",
     "invsup_panel", "invsup_promo", "admin_panel", "admin_settings", "owner_panel", "promo_menu",
@@ -504,6 +504,10 @@ async def _route(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await daily_gift_view(update, context)
     elif data == "add_account":
         await add_account_start(update, context)
+    elif data == "stars_trade_menu":
+        await stars_trade_menu(update, context)
+    elif data.startswith(("stars_sell", "stars_buy", "stars_price")):
+        await stars_trade_router(update, context)
     elif data == "sell_new_email":
         await sell_new_email_start(update, context)
     elif data == "sell_new_email_complete":
@@ -1387,6 +1391,7 @@ def main():
     app.add_handler(ChatMemberHandler(task_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(task_chat_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CommandHandler("release", owner_release_command))
+    app.add_handler(CommandHandler("starprice", stars_price_command))
     app.add_handler(CallbackQueryHandler(owner_release_confirm, pattern=r"^orel:"))
     app.add_handler(CallbackQueryHandler(owner_release_clear), group=-4)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, owner_release_input), group=-4)

@@ -36,6 +36,7 @@ async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [(t(uid, "btn_ask_ai"), "ask_ai")],   # زر الذكاء الاصطناعي وحده في أعلى القائمة
         (t(uid, "btn_sell_email"), "sell_email_menu"),
         (t(uid, "btn_gifts"), "gifts_menu"),
+        (t(uid, "btn_stars_trade"), "stars_trade_menu"),
         # إكمال مهام + شحن نقاط جنباً إلى جنب في صف واحد
         [(t(uid, "btn_tasks"), "tasks_menu"), (t(uid, "btn_topup"), "tasks_topup")],
         (t(uid, "btn_my_accounts"), "my_accounts"),
@@ -94,6 +95,169 @@ async def sell_email_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     buttons.append([(t(uid, "main_menu"), "main_menu")])
     await _safe_edit(query, t(uid, "sell_menu_title"), parse_mode=ParseMode.HTML,
                      reply_markup=kb_vertical(buttons))
+
+
+# ==================== بيع وشراء النجوم ====================
+STARS_PRICE_UNIT = 100  # الأسعار محددة لكل 100 نجمة
+STARS_SELL_OPTIONS = (1, 3, 5, 10, 100, 200, 300, 400)
+_STARS_PRICE_KEYS = {"sell": "stars_sell_price", "buy": "stars_buy_price"}
+
+
+async def stars_trade_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    uid = query.from_user.id
+    await _safe_edit(query, t(uid, "stars_menu_title"), parse_mode=ParseMode.HTML,
+                     reply_markup=kb_vertical([
+                         (t(uid, "btn_stars_sell"), "stars_sell"),
+                         (t(uid, "btn_stars_buy"), "stars_buy"),
+                         (t(uid, "btn_stars_prices"), "stars_prices"),
+                         (t(uid, "main_menu"), "main_menu"),
+                     ]))
+
+
+async def stars_trade_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    uid = query.from_user.id
+    data = query.data
+    if data == "stars_prices":
+        text = t(uid, "stars_prices_title")
+        buttons = [
+            (t(uid, "btn_stars_price_sell"), "stars_price:sell"),
+            (t(uid, "btn_stars_price_buy"), "stars_price:buy"),
+            (t(uid, "btn_stars_back"), "stars_trade_menu"),
+        ]
+    elif data.startswith("stars_price:"):
+        kind = data.split(":", 1)[1]
+        if kind not in _STARS_PRICE_KEYS:
+            return
+        # سعر البيع ثابت: 100 نجمة = 1$
+        price = 1.0 if kind == "sell" else load_config().get(_STARS_PRICE_KEYS[kind])
+        if price is None:
+            text = t(uid, "stars_price_unset")
+        else:
+            text = t(uid, f"stars_price_{kind}", unit=STARS_PRICE_UNIT, price=f"{float(price):.2f}")
+        buttons = [(t(uid, "btn_stars_back"), "stars_prices")]
+    elif data == "stars_sell":
+        text = t(uid, "stars_sell_choose")
+        options = [(f"⭐ {n}", f"stars_sell:{n}") for n in STARS_SELL_OPTIONS]
+        buttons = [options[i:i + 2] for i in range(0, len(options), 2)]
+        buttons.append((t(uid, "btn_stars_back"), "stars_trade_menu"))
+    elif data.startswith("stars_sell:"):
+        raw = data.split(":", 1)[1]
+        if raw.isdigit() and int(raw) in STARS_SELL_OPTIONS:
+            await _send_stars_sell_invoice(update, context, int(raw))
+        return
+    else:  # stars_buy : سيُضاف السلوك لاحقاً
+        text = t(uid, "stars_trade_soon")
+        buttons = [(t(uid, "btn_stars_back"), "stars_trade_menu")]
+    await _safe_edit(query, text, parse_mode=ParseMode.HTML, reply_markup=kb_vertical(buttons))
+
+
+def _stars_sell_cents(stars: int) -> int:
+    """ما يحصل عليه العضو بالسنت: كل نجمة = سنت واحد (ثابت)."""
+    return int(stars)
+
+
+def _parse_stars_sell_payload(payload: str):
+    """stsell:<uid>:<stars>:<cents> → (uid, stars, cents) أو None."""
+    parts = str(payload or "").split(":")
+    if len(parts) != 4 or parts[0] != "stsell" or not all(x.isdigit() for x in parts[1:]):
+        return None
+    return int(parts[1]), int(parts[2]), int(parts[3])
+
+
+async def _send_stars_sell_invoice(update: Update, context: ContextTypes.DEFAULT_TYPE, stars: int):
+    from telegram import LabeledPrice
+    uid = update.effective_user.id
+    chat_id = update.effective_chat.id
+    restriction = get_any_restriction_message(get_user(uid))
+    if restriction:
+        await context.bot.send_message(chat_id, restriction, parse_mode=ParseMode.HTML)
+        return
+    cents = _stars_sell_cents(stars)
+    try:
+        await context.bot.send_invoice(
+            chat_id=chat_id,
+            title=t(uid, "stars_invoice_title", stars=stars),
+            description=t(uid, "stars_invoice_desc", stars=stars, amount=f"{cents / 100:.2f}"),
+            payload=f"stsell:{uid}:{stars}:{cents}",
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(f"⭐ {stars}", stars)],
+        )
+    except Exception:
+        logger.exception("Failed to send stars sell invoice")
+        await context.bot.send_message(chat_id, t(uid, "stars_invoice_failed"))
+
+
+async def stars_sell_precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.pre_checkout_query
+    parsed = _parse_stars_sell_payload(query.invoice_payload)
+    uid = query.from_user.id
+    ok = bool(
+        parsed
+        and parsed[0] == uid
+        and parsed[1] in STARS_SELL_OPTIONS
+        and query.currency == "XTR"
+        and int(query.total_amount) == parsed[1]
+        and parsed[2] == _stars_sell_cents(parsed[1])
+        and not get_any_restriction_message(get_user(uid))
+    )
+    if ok:
+        await query.answer(ok=True)
+    else:
+        await query.answer(ok=False, error_message=t(uid, "stars_invoice_expired"))
+
+
+async def stars_sell_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    from telegram_bot import tasks
+    payment = update.message.successful_payment
+    parsed = _parse_stars_sell_payload(payment.invoice_payload)
+    uid = update.effective_user.id
+    if not parsed or parsed[0] != uid or payment.currency != "XTR" or int(payment.total_amount) != parsed[1]:
+        logger.warning("Unexpected stars sell payment for user %s", uid)
+        return
+    _, stars, cents = parsed
+    charge_id = str(payment.telegram_payment_charge_id)
+    user_data = get_user(uid)
+    seen = [str(x) for x in (user_data.get("topup_charge_ids") or [])]
+    if charge_id in seen:
+        return  # دفعة مكررة: لا تُضاف مرتين
+    user_data["topup_charge_ids"] = (seen + [charge_id])[-300:]
+    tasks._apply_credit(user_data, cents, f"Sold {stars} stars")
+    save_user(uid, user_data)
+    try:
+        from telegram_bot.referral_guard import record_topup_payment
+        record_topup_payment(uid, charge_id, stars)          # ليظهر في «إرجاع النجوم»
+    except Exception:
+        logger.exception("Could not record stars sale for refunds")
+    await update.message.reply_text(
+        t(uid, "stars_sell_done", stars=stars, amount=f"{cents / 100:.2f}"), parse_mode=ParseMode.HTML)
+    try:
+        await context.bot.send_message(
+            OWNER_ID, f"⭐ بيع نجوم\n🆔 {uid}\nالعدد: {stars}\nأُضيف: ${cents / 100:.2f}\nرقم العملية: {charge_id}")
+    except Exception:
+        pass
+
+
+async def stars_price_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/starprice buy السعر  (للمالك فقط) — سعر البيع ثابت"""
+    if not update.effective_user or not update.message or update.effective_user.id != OWNER_ID:
+        return
+    args = context.args or []
+    price = None
+    if len(args) == 2 and args[0].lower() == "buy":
+        try:
+            price = float(args[1])
+        except ValueError:
+            pass
+    if price is None or not 0 < price < 100000:
+        await update.message.reply_text("الاستخدام:\n/starprice buy 1.50\n\nسعر البيع ثابت: كل نجمة = سنت واحد.")
+        return
+    config = load_config()
+    config[_STARS_PRICE_KEYS[args[0].lower()]] = price
+    save_config(config)
+    await update.message.reply_text(f"✅ تم الحفظ: ${price:.2f} لكل {STARS_PRICE_UNIT} نجمة")
 
 
 async def gifts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -696,7 +860,9 @@ async def add_account_step(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                             reply_markup=kb_single(t(uid, "main_menu"), "main_menu"))
             SESSIONS.pop(uid, None); save_sessions()
             return
-        first_line = text.splitlines()[0].strip() if text else ""
+        first_line = text.splitlines()[0] if text else ""
+        # حذف المسافات والرموز المخفية من أول وآخر الإيميل فقط (وليس من الوسط)
+        first_line = re.sub(r"^[\s\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u3164\u2800]+|[\s\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u3164\u2800]+$", "", first_line)
         email = clean_email(first_line)          # للتخزين والعرض (كما كتبه العضو)
         email_key = normalize_email(email)       # للمقارنة (النقاط في Gmail مهملة)
         # الإيميل القديم: حروف إنجليزية وأرقام فقط ثم @gmail.com
