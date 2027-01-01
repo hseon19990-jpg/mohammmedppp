@@ -143,7 +143,31 @@ async def stars_trade_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
         options = [(f"⭐ {n}", f"stars_sell:{n}") for n in STARS_SELL_OPTIONS]
         buttons = [options[i:i + 2] for i in range(0, len(options), 2)]
         buttons.append([(t(uid, "btn_stars_custom"), "stars_sell_custom")])
+        buttons.append((t(uid, "btn_stars_withdraw"), "stars_withdraw"))
         buttons.append((t(uid, "btn_stars_back"), "stars_trade_menu"))
+    elif data in ("stars_withdraw", "stars_withdraw:usdt"):
+        # قسم سحب خاص بالنجوم: ماستر و USDT فقط
+        clear_pending_input(context, uid)
+        context.user_data["from_stars"] = True
+        restriction = get_any_restriction_message(get_user(uid))
+        if restriction:
+            text, buttons = restriction, []
+        elif data == "stars_withdraw":
+            text = t(uid, "stars_withdraw_choose",
+                     balance=f"{spendable_balance_cents(get_user(uid)) / 100:.2f}")
+            buttons = []
+            if get_active_crypto_withdrawals():
+                buttons.append(("💵 USDT", "stars_withdraw:usdt"))
+            # ماستر وآسيا وأثير (المتاح منها فقط)
+            buttons += [(f"{i['emoji']} {i['name']}", f"master_pick:{k}")
+                        for k, i in get_active_master_balance_config().items()]
+            buttons.append(("🚀 رشق التطبيقات", "smm_all_menu"))
+        else:
+            text = t(uid, "stars_withdraw_network")
+            buttons = [(f"{i['emoji']} {i['name']} | ${i['min']:.2f} | +${i['fee']:.2f}", f"crypto_pick:{k}")
+                       for k, i in get_active_crypto_withdrawals().items() if i["symbol"] == "USDT"]
+        buttons.append((t(uid, "btn_stars_back"),
+                        "stars_withdraw" if data.endswith("usdt") else "stars_sell"))
     elif data == "stars_sell_custom":
         clear_pending_input(context, uid)
         context.user_data["state"] = STARS_SELL_STATE

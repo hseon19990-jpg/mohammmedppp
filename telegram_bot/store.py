@@ -663,7 +663,7 @@ async def crypto_pick_network(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"{prompt}\n\n"
         f"<i>أو 'إلغاء' للعودة</i>",
         parse_mode=ParseMode.HTML,
-        reply_markup=kb_single("🔙 إلغاء", "crypto_withdraw_menu"))
+        reply_markup=kb_single("🔙 إلغاء", ("stars_withdraw" if context.user_data.get("from_stars") else "crypto_withdraw_menu")))
 
 
 async def crypto_handle_wallet(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -941,7 +941,7 @@ async def master_pick(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"<i>💡 العمولة تُخصم مرة واحدة فقط لكل طلب</i>\n\n"
         f"<i>أو 'إلغاء' للعودة</i>",
         parse_mode=ParseMode.HTML,
-        reply_markup=kb_single("🔙 إلغاء", "master_balances_menu"))
+        reply_markup=kb_single("🔙 إلغاء", ("stars_withdraw" if context.user_data.get("from_stars") else "master_balances_menu")))
 
 
 async def master_quantity_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -1252,6 +1252,7 @@ async def withdraw_store(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query and query.data == "withdraw_store":
         PENDING_PURCHASES.pop(uid, None)
         save_pending_purchases()
+    context.user_data.pop("from_stars", None)
     context.user_data.pop("buy_flow", None)
     user_data = get_user(uid)
     restriction = get_any_restriction_message(user_data)

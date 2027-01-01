@@ -513,7 +513,7 @@ async def _route(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith(("stars_buy", "sbuy")):
         from telegram_bot.stars_buy import stars_buy_router
         await stars_buy_router(update, context)
-    elif data.startswith(("stars_sell", "stars_price")):
+    elif data.startswith(("stars_sell", "stars_price", "stars_withdraw")):
         await stars_trade_router(update, context)
     elif data == "sell_new_email":
         await sell_new_email_start(update, context)
