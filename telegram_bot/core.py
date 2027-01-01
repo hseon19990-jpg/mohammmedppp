@@ -2198,6 +2198,8 @@ def keep_only_new_input(context: ContextTypes.DEFAULT_TYPE, user_id: int, before
 def clear_pending_input(context: ContextTypes.DEFAULT_TYPE, user_id: int):
     """يلغي أي خطوة تنتظر رسالة من العضو، حتى لا يلتقط زر قديم رسالة الزر الجديد."""
     clear_edit_state(context)
+    if str(context.user_data.get("state", "")).startswith(("stars_sell_", "sbuy_")):
+        context.user_data.pop("state", None)
     for key in _PENDING_INPUT_KEYS:
         context.user_data.pop(key, None)
     had_purchase = PENDING_PURCHASES.pop(user_id, None) is not None

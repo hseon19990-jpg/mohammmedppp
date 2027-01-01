@@ -1005,6 +1005,7 @@ async def owner_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     buttons = [
         maintenance_toggle_button(),
         ("🔗 رابط الدعم", "support_link_settings"),
+        ("⭐ إعدادات شراء النجوم", "sbuyo"),
         ("👥 الإدارية", "admin_management"),
         ("🙋 التطوع للأدمن", "volunteer_settings"),
         ("📝 نص الترقي لمشرف دعوات", "invsup_ptext"),

@@ -466,6 +466,10 @@ async def _route(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_forced_channel(update, context):
         return
 
+    # أي زر آخر يلغي انتظار عدد النجوم
+    if str(context.user_data.get("state", "")).startswith(("stars_sell_", "sbuy_")):
+        context.user_data.pop("state", None)
+
     # الانتقال إلى أي قائمة رئيسية يلغي الخطوة السابقة
     if data in _NAV_BUTTONS:
         clear_pending_input(context, update.effective_user.id)
@@ -506,7 +510,10 @@ async def _route(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await add_account_start(update, context)
     elif data == "stars_trade_menu":
         await stars_trade_menu(update, context)
-    elif data.startswith(("stars_sell", "stars_buy", "stars_price")):
+    elif data.startswith(("stars_buy", "sbuy")):
+        from telegram_bot.stars_buy import stars_buy_router
+        await stars_buy_router(update, context)
+    elif data.startswith(("stars_sell", "stars_price")):
         await stars_trade_router(update, context)
     elif data == "sell_new_email":
         await sell_new_email_start(update, context)
@@ -1391,7 +1398,11 @@ def main():
     app.add_handler(ChatMemberHandler(task_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(ChatMemberHandler(task_chat_member, ChatMemberHandler.CHAT_MEMBER))
     app.add_handler(CommandHandler("release", owner_release_command))
-    app.add_handler(CommandHandler("starprice", stars_price_command))
+    # شراء النجوم: group=-8 ليستقبل العدد وصورة الإثبات قبل بقية المعالجات
+    from telegram_bot.stars_buy import stars_buy_input
+    app.add_handler(MessageHandler(
+        filters.ChatType.PRIVATE & (filters.TEXT | filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND,
+        stars_buy_input), group=-8)
     app.add_handler(CallbackQueryHandler(owner_release_confirm, pattern=r"^orel:"))
     app.add_handler(CallbackQueryHandler(owner_release_clear), group=-4)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, owner_release_input), group=-4)

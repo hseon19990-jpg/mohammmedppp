@@ -11,6 +11,8 @@ async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_forced_channel(update, context):
         return
     clear_edit_state(context)
+    if str(context.user_data.get("state", "")).startswith("sbuy_"):
+        context.user_data.pop("state", None)
     context.user_data.pop("task_flow", None)
     context.user_data.pop("smm_flow", None)
     SESSIONS.pop(update.effective_user.id, None)
@@ -98,9 +100,9 @@ async def sell_email_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==================== بيع وشراء النجوم ====================
-STARS_PRICE_UNIT = 100  # الأسعار محددة لكل 100 نجمة
 STARS_SELL_OPTIONS = (1, 3, 5, 10, 100, 200, 300, 400)
-_STARS_PRICE_KEYS = {"sell": "stars_sell_price", "buy": "stars_buy_price"}
+STARS_SELL_MAX = 10000  # أقصى عدد في الفاتورة الواحدة
+STARS_SELL_STATE = "stars_sell_amount"
 
 
 async def stars_trade_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -128,28 +130,32 @@ async def stars_trade_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
         ]
     elif data.startswith("stars_price:"):
         kind = data.split(":", 1)[1]
-        if kind not in _STARS_PRICE_KEYS:
-            return
-        # سعر البيع ثابت: 100 نجمة = 1$
-        price = 1.0 if kind == "sell" else load_config().get(_STARS_PRICE_KEYS[kind])
-        if price is None:
-            text = t(uid, "stars_price_unset")
+        if kind == "sell":  # سعر البيع ثابت: 100 نجمة = 1$
+            text = t(uid, "stars_price_sell", unit=100, price="1.00")
+        elif kind == "buy":
+            from telegram_bot.stars_buy import buy_prices_text
+            text = await buy_prices_text()
         else:
-            text = t(uid, f"stars_price_{kind}", unit=STARS_PRICE_UNIT, price=f"{float(price):.2f}")
+            return
         buttons = [(t(uid, "btn_stars_back"), "stars_prices")]
     elif data == "stars_sell":
         text = t(uid, "stars_sell_choose")
         options = [(f"⭐ {n}", f"stars_sell:{n}") for n in STARS_SELL_OPTIONS]
         buttons = [options[i:i + 2] for i in range(0, len(options), 2)]
+        buttons.append([(t(uid, "btn_stars_custom"), "stars_sell_custom")])
         buttons.append((t(uid, "btn_stars_back"), "stars_trade_menu"))
+    elif data == "stars_sell_custom":
+        clear_pending_input(context, uid)
+        context.user_data["state"] = STARS_SELL_STATE
+        text = t(uid, "stars_sell_ask_amount", max=STARS_SELL_MAX)
+        buttons = [(t(uid, "btn_stars_back"), "stars_sell")]
     elif data.startswith("stars_sell:"):
         raw = data.split(":", 1)[1]
         if raw.isdigit() and int(raw) in STARS_SELL_OPTIONS:
             await _send_stars_sell_invoice(update, context, int(raw))
         return
-    else:  # stars_buy : سيُضاف السلوك لاحقاً
-        text = t(uid, "stars_trade_soon")
-        buttons = [(t(uid, "btn_stars_back"), "stars_trade_menu")]
+    else:
+        return
     await _safe_edit(query, text, parse_mode=ParseMode.HTML, reply_markup=kb_vertical(buttons))
 
 
@@ -190,6 +196,19 @@ async def _send_stars_sell_invoice(update: Update, context: ContextTypes.DEFAULT
         await context.bot.send_message(chat_id, t(uid, "stars_invoice_failed"))
 
 
+async def handle_stars_sell_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str):
+    """العدد الذي يكتبه البائع بنفسه (تُقبل الأرقام العربية أيضاً)."""
+    uid = update.effective_user.id
+    raw = text.strip()
+    if not (raw.isdecimal() and len(raw) <= 6 and 1 <= int(raw) <= STARS_SELL_MAX):
+        await update.message.reply_text(
+            t(uid, "stars_sell_bad_amount", max=STARS_SELL_MAX),
+            reply_markup=kb_vertical([(t(uid, "btn_stars_back"), "stars_sell")]))
+        return
+    context.user_data["state"] = "main_menu"
+    await _send_stars_sell_invoice(update, context, int(raw))
+
+
 async def stars_sell_precheckout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.pre_checkout_query
     parsed = _parse_stars_sell_payload(query.invoice_payload)
@@ -197,7 +216,7 @@ async def stars_sell_precheckout(update: Update, context: ContextTypes.DEFAULT_T
     ok = bool(
         parsed
         and parsed[0] == uid
-        and parsed[1] in STARS_SELL_OPTIONS
+        and 1 <= parsed[1] <= STARS_SELL_MAX
         and query.currency == "XTR"
         and int(query.total_amount) == parsed[1]
         and parsed[2] == _stars_sell_cents(parsed[1])
@@ -238,26 +257,6 @@ async def stars_sell_paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
             OWNER_ID, f"⭐ بيع نجوم\n🆔 {uid}\nالعدد: {stars}\nأُضيف: ${cents / 100:.2f}\nرقم العملية: {charge_id}")
     except Exception:
         pass
-
-
-async def stars_price_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/starprice buy السعر  (للمالك فقط) — سعر البيع ثابت"""
-    if not update.effective_user or not update.message or update.effective_user.id != OWNER_ID:
-        return
-    args = context.args or []
-    price = None
-    if len(args) == 2 and args[0].lower() == "buy":
-        try:
-            price = float(args[1])
-        except ValueError:
-            pass
-    if price is None or not 0 < price < 100000:
-        await update.message.reply_text("الاستخدام:\n/starprice buy 1.50\n\nسعر البيع ثابت: كل نجمة = سنت واحد.")
-        return
-    config = load_config()
-    config[_STARS_PRICE_KEYS[args[0].lower()]] = price
-    save_config(config)
-    await update.message.reply_text(f"✅ تم الحفظ: ${price:.2f} لكل {STARS_PRICE_UNIT} نجمة")
 
 
 async def gifts_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
